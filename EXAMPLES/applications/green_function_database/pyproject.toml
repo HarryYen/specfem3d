@@ -1,0 +1,10 @@
+[project]
+name = "green-function-database-cartesian"
+version = "0.1.0"
+description = "Green function database workflow for SPECFEM3D Cartesian"
+requires-python = ">=3.10"
+dependencies = [
+    "h5py",
+    "numpy",
+    "snakemake",
+]

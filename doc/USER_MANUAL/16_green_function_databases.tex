@@ -1,0 +1,213 @@
+\chapter{Green Function Databases}\label{cha:gf-databases}
+
+A Green function database stores the wavefield from a set of stations so that
+seismograms for many different sources can be computed later, without running
+the solver again. This is useful when you need seismograms for thousands of
+trial sources at the same few stations, for example in a source inversion
+(location, depth, origin time and moment tensor) with a 3D model.
+
+The database uses source--receiver reciprocity. Instead of one simulation per
+earthquake, you run three simulations per station: one with a point force at
+the station in the north, east and vertical direction. Each simulation stores the
+displacement on a small set of spectral elements around the source locations
+you expect, subsampled in time. This is the sparse reciprocal database of
+\citet{Sawade2024}, implemented first in SPECFEM3D\_GLOBE; the Cartesian version
+uses the same file layout. A database cannot give seismograms at stations that
+were not simulated, or for a source outside the stored elements.
+
+The method is not new. \citet{Zhao2006} described strain Green's tensors
+computed with reciprocity and used them for source and structure studies.
+\citet{Ding2021} computed a strain Green's function database with SPECFEM for
+regional source inversions. \citet{Simute2022} used a regional database for
+Bayesian source inversions with a 3D model of the Japanese Islands.
+\citet{Sawade2024} applied the method to the whole globe, and stored only the
+elements near earthquake locations.
+
+\paragraph{The contraction.}
+By reciprocity, the displacement at station $\mathbf{x}_r$ in direction $a$
+(N, E or Z) due to a moment tensor $\mathbf{M}$ at $\mathbf{x}_s$ is
+\begin{equation}
+u_a(\mathbf{x}_r,t) = \sum_{p,q} M_{pq}\,\epsilon^{a}_{pq}(\mathbf{x}_s,t),
+\label{eq:gf-classic}
+\end{equation}
+where $\epsilon^{a}$ is the strain at the source due to a unit force at the
+station in direction $a$ (we leave out the source time function here).
+Inside a spectral element, the strain follows from the stored displacement
+$u^a_p(ijk,t)$ at the GLL points and the derivatives of the Lagrange polynomials
+$\ell_{ijk}(\mathbf{x}) = \ell_i(\xi)\,\ell_j(\eta)\,\ell_k(\gamma)$:
+\begin{equation}
+\epsilon^{a}_{pq}(\mathbf{x}_s,t) = \frac{1}{2}\sum_{i,j,k}
+\left[u^a_p(ijk,t)\,\partial_q\ell_{ijk}(\mathbf{x}_s) + u^a_q(ijk,t)\,\partial_p\ell_{ijk}(\mathbf{x}_s)\right].
+\end{equation}
+Because $\mathbf{M}$ is symmetric and all operations are linear, Equation~(\ref{eq:gf-classic})
+becomes
+\begin{equation}
+u_a(\mathbf{x}_r,t) = \sum_{p}\sum_{i,j,k} w_{p,ijk}\,u^a_p(ijk,t),
+\qquad
+w_{p,ijk} = \sum_q M_{pq}\,\partial_q\ell_{ijk}(\mathbf{x}_s).
+\label{eq:gf-weights}
+\end{equation}
+The weights $w$ depend only on the source, so the seismogram is one dot product
+per time sample. For a force $\mathbf{f}$, the weights are
+$w_{p,ijk} = f_p\,\ell_{ijk}(\mathbf{x}_s)$. This is why the database stores
+displacement on whole elements rather than strain at points: it needs half the
+storage (three components instead of six) and allows a source anywhere inside a
+stored element.
+
+
+\section{Generating a Database}\label{sec:gf-generate}
+
+The database is written by the solver \texttt{xspecfem3D}, on CPUs (with MPI) or
+GPUs (\texttt{GPU\_MODE}). The code must be configured with HDF5, for example:
+\begin{verbatim}
+./configure --with-hdf5 HDF5_INC=<dir> HDF5_LIBS="-L<dir> -lhdf5_fortran -lhdf5hl_fortran -lhdf5"
+\end{verbatim}
+
+\subsection{Parameters in the \texttt{Par\_file}}
+
+The following entries control the database. They are not in the default
+\texttt{DATA/Par\_file}; if they are missing, the default values are used.
+\begin{description}
+\item[\texttt{GF\_DATABASE\_ENABLED}] Set to \texttt{.true.} to write a database.
+  Default: \texttt{.false.}
+\item[\texttt{GF\_DATABASE\_PATH}] The directory of the database. All simulations
+  for all stations must write to the same directory.
+  Default: \texttt{OUTPUT\_FILES/gf\_database/}.
+\item[\texttt{GF\_MIN\_PERIOD}] The database period $T$ in seconds, the shortest
+  period the database represents. The value \texttt{0} means automatic: the
+  ``Minimum period resolved'' that the solver prints in \texttt{output\_solver.txt}.
+  That estimate is mesh-wide and set by the slowest element, so a positive value can
+  be used instead; the solver warns if it is below the resolved period.
+  Default: \texttt{0}.
+\item[\texttt{GF\_SUBSAMPLE\_STEP}] Store every $N$-th time step. The value
+  \texttt{0} means automatic, $N = \max(1, \lfloor T/(20\,\Delta t)\rfloor)$,
+  about 20 samples per database period. Default: \texttt{0}.
+\item[\texttt{GF\_BUFFER\_SIZE}] Number of stored samples kept in memory before
+  they are written to disk. Default: \texttt{100}.
+\item[\texttt{GF\_NEIGHBOR\_SHELLS}] Number of layers of neighbor elements
+  stored around each element that contains a GF location. Default: \texttt{1}.
+\item[\texttt{GF\_OVERWRITE}] Write elements again even if they are already
+  complete. Default: \texttt{.false.}
+\end{description}
+Each database simulation must be a forward simulation
+(\texttt{SIMULATION\_TYPE = 1}) with exactly one force with one non-zero
+direction, and \texttt{USE\_FORCE\_POINT\_SOURCE = .true.} The following are not
+supported and stop with a message: \texttt{LTS\_MODE}, \texttt{USE\_LDDRK},
+\texttt{UNDO\_ATTENUATION\_AND\_OR\_PML}, \texttt{NUMBER\_OF\_SIMULTANEOUS\_RUNS > 1},
+\texttt{USE\_EXTERNAL\_SOURCE\_FILE}, \texttt{USE\_RICKER\_TIME\_FUNCTION},
+\texttt{USE\_CMT\_AND\_FORCE\_SOURCE}, \texttt{COUPLE\_WITH\_INJECTION\_TECHNIQUE}
+and \texttt{HDF5\_IO\_NODES > 0}.
+
+\subsection{Input files}
+
+\texttt{DATA/GF\_LOCATIONS} lists the source locations the database must cover,
+one per line, in the same order and units as a \texttt{CMTSOLUTION} or
+\texttt{FORCESOLUTION}: latitude (or UTM $y$), longitude (or UTM $x$) and depth
+in km below the free surface. With \texttt{USE\_SOURCES\_RECEIVERS\_Z = .true.}
+the third column is the $z$ coordinate in m. Lines that start with
+\texttt{\#} are comments:
+\begin{verbatim}
+# latorUTM  longorUTM  depth_km
+33.60   -118.40   10.0
+33.45   -118.55    3.0
+\end{verbatim}
+The solver locates each GF location in the mesh as it locates a source, and adds
+\texttt{GF\_NEIGHBOR\_SHELLS} layers of neighbor elements (elements that share a node),
+also across MPI slices. A GF location must be in an elastic element; otherwise the
+solver stops and names the line of \texttt{GF\_LOCATIONS}. Neighbor elements that
+are not elastic (for example in a fluid layer) are not stored; their number is
+printed in \texttt{output\_solver.txt}.
+
+\texttt{DATA/FORCESOLUTION} puts a force at the station. You need three simulations
+per station, one for each direction. The first line must give the station as
+\texttt{NET.STA}, and the depth is the burial of the station in \textbf{km}
+(the \texttt{STATIONS} file gives the burial in m). For station GF.S01 in the north direction:
+\begin{verbatim}
+FORCE  GF.S01
+time shift:     0.0
+hdurorf0:       0.0
+latorUTM:       33.3500
+longorUTM:      -118.6500
+depth:          0.000000
+source time function:            0
+factor force source:             1.d10
+component dir vect source E:     0.0
+component dir vect source N:     1.0
+component dir vect source Z_UP:  0.0
+\end{verbatim}
+All simulations must use the same mesh and the same simulation parameters.
+A later simulation that differs from the database in, for example, \texttt{DT},
+\texttt{NSTEP}, the start time, the database period, the subsample step, NGLL,
+the UTM settings or the mesh extent stops and names the mismatching value.
+
+\paragraph{Running several simulations.}
+Simulations for different stations can run at the same time into the same
+database. The three simulations of one station (N, E and Z) must run one after
+another, because they write into the same files. Each simulation that runs at the
+same time as another needs its own run directory and its own \texttt{LOCAL\_PATH}
+directory (it may contain links to the mesh files), because the solver writes a
+test file there when it starts. A simulation that is interrupted leaves its
+elements marked as incomplete and is done again when it is restarted; complete
+elements are skipped unless \texttt{GF\_OVERWRITE = .true.} When all simulations
+are done, the script \url{utils/green_function/gf_build_manifest.py} writes an index
+of the elements, and \url{utils/green_function/gf_check_database.py} checks the
+structure of the database.
+
+\paragraph{Depth of a source.}
+Source depths are measured from the free surface, as in the solver. The database
+therefore stores, for every GLL point of a stored element, the free-surface elevation
+that the solver would use for a source at the same horizontal position, so that a
+source depth can be converted to $z$ at extraction. The solver's surface elevation is
+itself an interpolation of the surface GLL points, so with topography a depth converted
+at extraction can differ slightly from the one in a forward simulation; the
+difference is expected to be far smaller than the wavelengths the mesh resolves. A mesh without a top free surface
+(for example with \texttt{STACEY\_INSTEAD\_OF\_FREE\_SURFACE}) has no depth convention;
+the solver then stops and asks for \texttt{USE\_SOURCES\_RECEIVERS\_Z = .true.}
+
+\subsection{Source time function of the database}
+
+The solver ignores the source time function and half duration of the
+\texttt{FORCESOLUTION} (\texttt{hdurorf0} only enters the start time). It uses
+its own Gaussian source time function with half duration $h_{\mathrm{db}} = T/10$,
+where $T$ is the database period, low-pass filtered (fourth-order Butterworth,
+applied forward and backward so that it has zero phase) at the Nyquist frequency of
+the stored samples. The simulation starts at least $T/2$ before the source. The
+source time function is written to \texttt{OUTPUT\_FILES/gf\_stf.txt} and to the
+station file of the database. A source with a half duration $h > h_{\mathrm{db}}$
+is obtained by convolving with a Gaussian of half duration
+$\sqrt{h^2 - h_{\mathrm{db}}^2}$.
+
+\subsection{Output}
+
+The database is a directory of HDF5 files:
+\begin{verbatim}
+GFDB/mesh_info.h5                    time axis, subsampling, period, UTM settings, mesh extent
+GFDB/stations/NET.STA.h5             station position, source time function, completion flags
+GFDB/elements/<id>/coordinates.h5    GLL point coordinates and surface elevation of one element
+GFDB/elements/<id>/NET.STA.h5        displacement of one element, one station
+GFDB/manifest.csv, centroids.bin     element index (gf_build_manifest.py)
+\end{verbatim}
+The element directory \texttt{<id>} is a 16-digit hexadecimal Morton code of the
+element center, normalized with the mesh extent. The database stores
+\emph{displacement} (in m), not strain. Each element file holds an array of shape
+$3\times3\times N_{\mathrm{GLL}}^3\times n_t$ (force direction in the order N, E, Z;
+displacement component $x$, $y$, $z$, that is E, N, up; GLL points; stored samples)
+in the precision of the solver, so one element and one station need
+$3\cdot3\cdot125\cdot n_t\cdot4$ bytes with single precision and NGLL = 5.
+\texttt{mesh\_info.h5} carries the tag \texttt{flavor = cartesian} and a format
+version, so that tools can tell a Cartesian database from a SPECFEM3D\_GLOBE one.
+
+\section{Example}\label{sec:gf-examples}
+
+\texttt{EXAMPLES/applications/green\_function\_database/} builds a database for
+three stations and four GF locations in the model of the \texttt{meshfem3D}
+\texttt{simple\_model} example, with a flat free surface (\texttt{variant=flat}) or
+with topography (\texttt{variant=topo}). The workflow is a Snakemake file run in
+a \texttt{uv} environment:
+\begin{verbatim}
+cd EXAMPLES/applications/green_function_database
+uv run snakemake --cores 12 --config variant=topo
+\end{verbatim}
+It meshes the model, runs the three reciprocal simulations of each station (stations
+in parallel, components in sequence), builds the manifest and checks the database.
+See the \texttt{README.md} of the example for the settings.

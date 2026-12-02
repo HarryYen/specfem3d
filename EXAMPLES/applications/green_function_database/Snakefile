@@ -1,0 +1,209 @@
+"""
+Snakemake workflow: Green function database for SPECFEM3D Cartesian.
+
+Builds the mesh of one variant (flat or topo free surface), then runs three
+reciprocal simulations (force N, E, Z) per station into one shared database,
+builds the manifest and checks the database structure.
+
+The three components of one station run one after another (they write into the
+same element files); different stations may run at the same time. Each run uses
+NPROC MPI ranks, so `--cores` controls how many stations run in parallel.
+
+Usage (from this directory, after compiling SPECFEM3D with --with-hdf5):
+    uv run snakemake --cores 4  --config variant=flat              # one station at a time
+    uv run snakemake --cores 12 --config variant=topo              # three stations in parallel
+    uv run snakemake --cores 8  --config variant=flat MPIRUN="srun -n {nproc} --exact"   # inside Slurm
+
+Configuration (override with --config KEY=VALUE):
+    variant      flat | topo                                     (default flat)
+    SPECFEM_DIR  SPECFEM3D root directory (for utils/)            (default ../../..)
+    SPECFEM_BIN  directory with xmeshfem3D, xgenerate_databases, xspecfem3D
+                                                                  (default SPECFEM_DIR/bin)
+    NPROC        MPI ranks per run, must match the mesh (default 4)
+    MPIRUN       launcher, {nproc} is replaced                    (default "mpirun -np {nproc}")
+    NSTEP        override NSTEP of the Par_file (e.g. a short CI run)
+    FACTOR_FORCE force magnitude in N                             (default 1.d10)
+"""
+
+import os
+import re
+import shutil
+
+VARIANT = config.get("variant", "flat")
+if VARIANT not in ("flat", "topo"):
+    raise ValueError(f"variant must be flat or topo, got {VARIANT}")
+
+SPECFEM_DIR = os.path.abspath(config.get("SPECFEM_DIR", os.path.join("..", "..", "..")))
+SPECFEM_BIN = os.path.abspath(config.get("SPECFEM_BIN", os.path.join(SPECFEM_DIR, "bin")))
+GF_UTILS = os.path.join(SPECFEM_DIR, "utils", "green_function")
+NPROC = int(config.get("NPROC", 4))
+MPIRUN = config.get("MPIRUN", "mpirun -np {nproc}").format(nproc=NPROC)
+NSTEP = config.get("NSTEP", None)
+FACTOR_FORCE = config.get("FACTOR_FORCE", "1.d10")
+
+COMMON = "common"
+BASE = os.path.join(VARIANT, "db_base")
+SIMDIR = os.path.join(VARIANT, "simulations")
+GFDB = os.path.abspath(os.path.join(VARIANT, "GFDB"))
+COMPONENTS = ["N", "E", "Z"]
+
+
+def parse_stations(path):
+    """STATIONS: station network latitude longitude elevation burial (m)."""
+    stations = {}
+    with open(path) as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 6 and not p[0].startswith("#"):
+                stations[f"{p[1]}.{p[0]}"] = dict(lat=p[2], lon=p[3], burial=float(p[5]))
+    return stations
+
+
+STATIONS = parse_stations(os.path.join(COMMON, "DATA", "STATIONS"))
+
+
+def set_par(path, name, value):
+    """Sets one Par_file entry, which must occur exactly once."""
+    with open(path) as f:
+        text = f.read()
+    text, n = re.subn(rf"^({name}\s*=\s*).*$", rf"\g<1>{value}", text, flags=re.M)
+    if n != 1:
+        raise ValueError(f"expected one {name} line in {path}, found {n}")
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def forcesolution(station, comp):
+    """FORCESOLUTION of the reciprocal simulation: unit direction comp at the station."""
+    s = STATIONS[station]
+    e, n, z = (1.0 if comp == c else 0.0 for c in ("E", "N", "Z"))
+    # the database STF replaces the one given here; hdurorf0 only enters the start time t0
+    return (
+        f"FORCE  {station}\n"
+        f"time shift:     0.0\n"
+        f"hdurorf0:       0.0\n"
+        f"latorUTM:       {s['lat']}\n"
+        f"longorUTM:      {s['lon']}\n"
+        f"depth:          {s['burial'] / 1000.0:.6f}\n"      # STATIONS burial in m, FORCESOLUTION depth in km
+        f"source time function:            0\n"
+        f"factor force source:             {FACTOR_FORCE}\n"
+        f"component dir vect source E:     {e}\n"
+        f"component dir vect source N:     {n}\n"
+        f"component dir vect source Z_UP:  {z}\n"
+    )
+
+
+rule all:
+    input:
+        os.path.join(VARIANT, "check.ok"),
+
+
+rule mesh:
+    """Assembles the variant's DATA, then runs the mesher and the database generator."""
+    output:
+        flag=os.path.join(BASE, "mesh.done"),
+    run:
+        data = os.path.join(BASE, "DATA")
+        if os.path.exists(data):
+            shutil.rmtree(data)
+        shutil.copytree(os.path.join(COMMON, "DATA"), data)
+        shell("python make_interfaces.py {VARIANT} {data}/meshfem3D_files")
+        if NSTEP is not None:
+            set_par(os.path.join(data, "Par_file"), "NSTEP", NSTEP)
+        # the mesher counts the sources, so a FORCESOLUTION must exist (each run writes its own)
+        with open(os.path.join(data, "FORCESOLUTION"), "w") as f:
+            f.write(forcesolution(next(iter(STATIONS)), "N"))
+        for d in ("OUTPUT_FILES", "DATABASES_MPI"):
+            os.makedirs(os.path.join(BASE, d), exist_ok=True)
+        if not os.path.exists(os.path.join(BASE, "bin")):
+            os.symlink(SPECFEM_BIN, os.path.join(BASE, "bin"))
+        shell(
+            "cd {BASE} && cp DATA/meshfem3D_files/Mesh_Par_file OUTPUT_FILES/ && "
+            "{MPIRUN} ./bin/xmeshfem3D > OUTPUT_FILES/run_mesher.log 2>&1 && "
+            "{MPIRUN} ./bin/xgenerate_databases > OUTPUT_FILES/run_databases.log 2>&1"
+        )
+        with open(output.flag, "w") as f:
+            f.write("mesh done\n")
+
+
+rule setup_station:
+    """Run directory of one station, shared by its three components."""
+    input:
+        os.path.join(BASE, "mesh.done"),
+    output:
+        flag=os.path.join(SIMDIR, "{station}", "setup.done"),
+    run:
+        sim = os.path.join(SIMDIR, wildcards.station)
+        for d in ("DATA", "OUTPUT_FILES", "DATABASES_MPI"):
+            os.makedirs(os.path.join(sim, d), exist_ok=True)
+        if not os.path.exists(os.path.join(sim, "bin")):
+            os.symlink(SPECFEM_BIN, os.path.join(sim, "bin"))
+        # own DATABASES_MPI directory with links to the mesh files: the solver writes and
+        # deletes a test file in LOCAL_PATH at startup, so concurrent runs must not share it
+        base_db = os.path.abspath(os.path.join(BASE, "DATABASES_MPI"))
+        for name in os.listdir(base_db):
+            link = os.path.join(sim, "DATABASES_MPI", name)
+            if not os.path.lexists(link):
+                os.symlink(os.path.join(base_db, name), link)
+        # header files written by the mesher, read by the solver
+        for name in ("values_from_mesher.h", "surface_from_mesher.h"):
+            shutil.copy2(os.path.join(BASE, "OUTPUT_FILES", name), os.path.join(sim, "OUTPUT_FILES"))
+        for name in ("Par_file", "STATIONS", "GF_LOCATIONS"):
+            shutil.copy2(os.path.join(BASE, "DATA", name), os.path.join(sim, "DATA"))
+        set_par(os.path.join(sim, "DATA", "Par_file"), "GF_DATABASE_PATH", GFDB + "/")
+        with open(output.flag, "w") as f:
+            f.write("setup done\n")
+
+
+def previous_component(wildcards):
+    """N needs the run directory; E needs N; Z needs E (same element files)."""
+    i = COMPONENTS.index(wildcards.comp)
+    sim = os.path.join(SIMDIR, wildcards.station)
+    if i == 0:
+        return os.path.join(sim, "setup.done")
+    return os.path.join(sim, f"done_{COMPONENTS[i - 1]}.flag")
+
+
+rule reciprocal:
+    """One reciprocal simulation: force in direction comp at the station."""
+    input:
+        previous_component,
+    output:
+        flag=os.path.join(SIMDIR, "{station}", "done_{comp}.flag"),
+    wildcard_constraints:
+        comp="N|E|Z",
+    threads: NPROC
+    run:
+        sim = os.path.join(SIMDIR, wildcards.station)
+        with open(os.path.join(sim, "DATA", "FORCESOLUTION"), "w") as f:
+            f.write(forcesolution(wildcards.station, wildcards.comp))
+        # builds with IMAIN = ISTANDARD_OUTPUT (as in CI) write no output_solver.txt;
+        # their solver output is in run_solver_{comp}.log
+        shell(
+            "cd {sim} && {MPIRUN} ./bin/xspecfem3D > OUTPUT_FILES/run_solver_{wildcards.comp}.log 2>&1 && "
+            "if [ -f OUTPUT_FILES/output_solver.txt ]; then "
+            "cp OUTPUT_FILES/output_solver.txt OUTPUT_FILES/output_solver_{wildcards.comp}.txt; fi"
+        )
+        with open(output.flag, "w") as f:
+            f.write(f"{wildcards.comp} done\n")
+
+
+rule manifest:
+    """Element manifest (centroids.bin, manifest.csv) and completion summary."""
+    input:
+        expand(os.path.join(SIMDIR, "{station}", "done_Z.flag"), station=STATIONS),
+    output:
+        os.path.join(GFDB, "centroids.bin"),
+    shell:
+        "python {GF_UTILS}/gf_build_manifest.py {GFDB}"
+
+
+rule check:
+    """Structural check of the database (names, types, shapes, completion flags)."""
+    input:
+        os.path.join(GFDB, "centroids.bin"),
+    output:
+        os.path.join(VARIANT, "check.ok"),
+    shell:
+        "python {GF_UTILS}/gf_check_database.py {GFDB} --require-complete "
+        "> {output}.log && mv {output}.log {output}"

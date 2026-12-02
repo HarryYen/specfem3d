@@ -1,0 +1,9 @@
+# Green function database locations: latorUTM  longorUTM  depth (km)
+# (a) mid-block, 10 km depth
+33.6000000   -118.4000000   10.0
+# (b) shallow, 3 km depth
+33.4500000   -118.5500000    3.0
+# (c) 50 m east of the MPI slice boundary x = 369840.19 m (UTM zone 11), 8 km depth
+33.79216788  -118.40544244   8.0
+# (d) under the bump of the topo variant, 5 km depth
+33.8500000   -118.1500000    5.0
