@@ -331,7 +331,7 @@
       write(IMAIN,'(a,i6,a,i6,a,3es16.7,a,i6,a,i9,a,es12.4,a)') &
         '  GF location #',igf,' (line ',gf_location_line(igf),'):  x/y/z = ', &
         x_found(igf),y_found(igf),z_found(igf), &
-        '  -> slice ',gf_islice_selected(igf), &
+        '  in slice ',gf_islice_selected(igf), &
         '  element ',gf_ispec_selected(igf), &
         '  (error ',final_distance(igf),' m)'
     enddo

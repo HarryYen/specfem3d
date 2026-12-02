@@ -176,7 +176,7 @@
       write(IOUT_STF, '(a)') '# time(s)  stf_unfiltered  stf_filtered'
       do it = 1, NSTEP
         timeval = dble(it-1) * DT - t0
-        write(IOUT_STF, '(3ES20.10)') timeval, stf_unfiltered(it), stf_raw(it)
+        write(IOUT_STF, '(3ES20.10E3)') timeval, stf_unfiltered(it), stf_raw(it)
       enddo
       close(IOUT_STF)
     endif
