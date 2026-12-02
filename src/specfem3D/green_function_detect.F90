@@ -43,12 +43,12 @@
 
   use specfem_par, only: myrank,OUTPUT_FILES, &
     comp_dir_vect_source_E,comp_dir_vect_source_N,comp_dir_vect_source_Z_UP, &
-    islice_selected_source,ispec_selected_source
+    islice_selected_source,ispec_selected_source,factor_force_source
 
   use specfem_par_elastic, only: ispec_is_elastic
 
   use green_function_par, only: gf_force_component,gf_network_name,gf_station_name, &
-    gf_station_lat,gf_station_lon,gf_station_depth,gf_station_xyz
+    gf_station_lat,gf_station_lon,gf_station_depth,gf_station_xyz,gf_factor_force_source
 
   implicit none
 
@@ -86,6 +86,9 @@
     print *, '  comp_dir_vect_source_Z_UP = ', comp_dir_vect_source_Z_UP(1)
     stop 'Error: GF_DATABASE_ENABLED requires exactly one nonzero force component (N, E, or Z)'
   endif
+
+  ! force magnitude (available on all ranks)
+  gf_factor_force_source = factor_force_source(1)
 
   if (has_N) gf_force_component = 1
   if (has_E) gf_force_component = 2

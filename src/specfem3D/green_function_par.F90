@@ -45,6 +45,8 @@ module green_function_par
   double precision :: gf_station_depth = 0.d0
   ! mesh coordinates of the located station force (m)
   double precision, dimension(3) :: gf_station_xyz = 0.d0
+  ! force magnitude of the FORCESOLUTION (N); kept because the solver frees factor_force_source
+  double precision :: gf_factor_force_source = 0.d0
 
   ! STF (Stage 3)
   ! database period in use: GF_MIN_PERIOD if > 0, else the solver's min_resolved_period

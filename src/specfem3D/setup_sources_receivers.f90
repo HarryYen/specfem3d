@@ -329,6 +329,9 @@
   ! determines onset time
   call setup_stf_constants()
 
+  ! Green function database: filtered Gaussian STF (needs t0; used by print_stf_file and the time loop)
+  if (GF_DATABASE_ENABLED) call gf_compute_stf()
+
   ! prints source time functions to output files
   if (PRINT_SOURCE_TIME_FUNCTION) call print_stf_file()
 

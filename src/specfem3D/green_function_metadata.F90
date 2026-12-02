@@ -632,15 +632,14 @@
 
   use constants, only: CUSTOM_REAL,IMAIN,MAX_STRING_LEN
 
-  use specfem_par, only: myrank, NSTEP, &
-    tshift_src, factor_force_source
+  use specfem_par, only: myrank, NSTEP, tshift_src
 
   use shared_parameters, only: GF_DATABASE_PATH
 
   use green_function_par, only: &
     gf_network_name, gf_station_name, &
     gf_hdur, gf_f_cutoff, gf_stf, &
-    gf_station_lat, gf_station_lon, gf_station_depth, gf_station_xyz
+    gf_station_lat, gf_station_lon, gf_station_depth, gf_station_xyz, gf_factor_force_source
 
   implicit none
 
@@ -724,7 +723,7 @@
 
     call h5screate_simple_f(1, adim, aspace_id, hdferr)
     call h5acreate_f(fid, 'factor_force_source', H5T_NATIVE_DOUBLE, aspace_id, attr_id, hdferr)
-    attr_dp(1) = factor_force_source(1)
+    attr_dp(1) = gf_factor_force_source
     call h5awrite_f(attr_id, H5T_NATIVE_DOUBLE, attr_dp, adim, hdferr)
     call h5aclose_f(attr_id, hdferr)
     call h5sclose_f(aspace_id, hdferr)
