@@ -1057,6 +1057,35 @@ jobs:
       run: ./.github/scripts/run_tests.sh
       shell: bash
 
+  linuxTest_20b:
+    name: Test 20b - Green function database HDF5
+    runs-on: ubuntu-latest
+    needs: [compilationChecks]
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install packages
+      env:
+        HDF5: true
+      run: ./.github/scripts/run_install.sh
+      shell: bash
+
+    - name: Run build
+      env:
+        TESTFLAGS: --with-mpi
+        HDF5: true
+      run: ./.github/scripts/run_build.sh
+      shell: bash
+
+    - name: Run test
+      run: |
+        if [ -f $HOME/.tmprc ]; then source $HOME/.tmprc; fi
+        pip install --user uv
+        cd EXAMPLES/applications/green_function_database/
+        uv run snakemake --cores 4 --config variant=flat NSTEP=200 MPIRUN="mpirun --oversubscribe -np {nproc}"
+      shell: bash
+
   linuxTest_21:
     name: Test 21 - meshfem3D simple model w/ ADIOS2
     runs-on: ubuntu-latest
