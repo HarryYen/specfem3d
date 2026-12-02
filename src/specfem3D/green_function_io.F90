@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -36,6 +36,7 @@
 !----   where nt_sub = NSTEP / GF_SUBSAMPLE_STEP
 !----   dim 1: force component (N, E, Z) — GF_NCOMP_FORCE
 !----   dim 2: displacement component (x, y, z) — GF_NCOMP_DISP
+!----          (mesh axes: x = E, y = N, z = up, in m)
 !----   dims 3-5: GLL indices (NGLLX, NGLLY, NGLLZ)
 !----   dim 6: subsampled time snapshots
 !----
@@ -363,16 +364,13 @@
 
 #ifdef USE_HDF5
 
-  use constants, only: CUSTOM_REAL,NDIM,NGLLX,NGLLY,NGLLZ,GF_NCOMP_DISP
+  use constants, only: CUSTOM_REAL,NDIM,NGLLX,NGLLY,NGLLZ
 
   use shared_parameters, only: GF_DATABASE_ENABLED,GF_SUBSAMPLE_STEP,GF_BUFFER_SIZE
 
-  use specfem_par, only: scale_displ,GPU_MODE,Mesh_pointer,NGLOB_CRUST_MANTLE
+  use specfem_par, only: GPU_MODE,Mesh_pointer,NGLOB_AB,ibool
 
-  use specfem_par_crustmantle, only: &
-    displ_crust_mantle, &
-    ibool => ibool_crust_mantle, &
-    displ => displ_crust_mantle
+  use specfem_par_elastic, only: displ
 
   use green_function_par, only: &
     gf_nelem_local, gf_local_elements, &
@@ -384,7 +382,6 @@
 
   ! local variables
   integer :: ielem, ispec, i, j, k, iglob
-  real(kind=CUSTOM_REAL) :: scale
 
   ! skip if no local elements or GF not enabled
   if (.not. GF_DATABASE_ENABLED) return
@@ -394,17 +391,16 @@
   if (mod(it, GF_SUBSAMPLE_STEP) /= 0) return
 
   ! In GPU mode the wavefield lives on the device during the time loop; copy
-  ! the crust/mantle displacement back to the host before reading it.
+  ! the displacement back to the host before reading it (stored steps only).
   if (GPU_MODE) then
-    call transfer_displ_cm_from_device(NDIM*NGLOB_CRUST_MANTLE, displ_crust_mantle, Mesh_pointer)
+    call transfer_displ_from_device(NDIM*NGLOB_AB, displ, Mesh_pointer)
   endif
 
   ! increment buffer position
   gf_ibuf = gf_ibuf + 1
   gf_isnap = gf_isnap + 1
 
-  ! scale_displ converts non-dimensional displacement to meters
-  scale = real(scale_displ, kind=CUSTOM_REAL)
+  ! note: the Cartesian solver works in SI units, displacement is in m (no scaling)
 
   ! extract displacement for all tagged elements into buffer
   do ielem = 1, gf_nelem_local
@@ -414,9 +410,9 @@
       do j = 1, NGLLY
         do i = 1, NGLLX
           iglob = ibool(i, j, k, ispec)
-          gf_buffer(1, i, j, k, gf_ibuf, ielem) = displ(1, iglob) * scale
-          gf_buffer(2, i, j, k, gf_ibuf, ielem) = displ(2, iglob) * scale
-          gf_buffer(3, i, j, k, gf_ibuf, ielem) = displ(3, iglob) * scale
+          gf_buffer(1, i, j, k, gf_ibuf, ielem) = displ(1, iglob)
+          gf_buffer(2, i, j, k, gf_ibuf, ielem) = displ(2, iglob)
+          gf_buffer(3, i, j, k, gf_ibuf, ielem) = displ(3, iglob)
         enddo
       enddo
     enddo
@@ -587,14 +583,18 @@
   implicit none
 
   if (.not. GF_DATABASE_ENABLED) return
-  if (gf_nelem_local == 0) return
 
   ! flush remaining data in buffer
-  if (gf_ibuf > 0) then
+  if (gf_nelem_local > 0 .and. gf_ibuf > 0) then
     call gf_flush_buffer()
   endif
 
-  ! update completion flags on element and station files
+  ! all ranks must have written their elements before the completion flags are set
+  call synchronize_all()
+
+  ! update completion flags on element files (each rank) and station file (rank 0)
+  ! note: called on every rank, also those without stored elements, so that
+  !       rank 0 always updates the station file
   call gf_update_completion_flags()
 
   ! verify all snapshots were written

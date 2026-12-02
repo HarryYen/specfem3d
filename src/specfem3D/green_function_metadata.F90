@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -28,10 +28,11 @@
 !----
 !---- Green function database: metadata, coordinate, and mesh info writing.
 !----
-!---- Per-element coordinates.h5: full GLL node coordinates (3,5,5,5)
-!---- Per-database mesh_info.h5: topography + ellipticity arrays (write-once)
-!---- Per-station stations/{net}.{sta}.h5: simulation params, STF, station info
-!---- Completion tracking: computed_N/E/Z/ALL attributes on station displacement files
+!---- Per-element coordinates.h5: full GLL node coordinates (3,5,5,5), surface
+!----                              elevation (5,5,5) and medium tag
+!---- Per-database mesh_info.h5: simulation parameters and coordinate convention (write-once)
+!---- Per-station stations/{net}.{sta}.h5: station info, STF, completion flags
+!---- Completion tracking: computed_N/E/Z/ALL attributes on element and station files
 !----
 
 !
@@ -44,7 +45,9 @@
 !   {GF_DATABASE_PATH}/elements/{morton_hex}/coordinates.h5
 !
 ! Contains the full GLL node coordinates (3, NGLLX, NGLLY, NGLLZ)
-! needed for point-in-element location and Lagrange interpolation at extraction time.
+! needed for point-in-element location and Lagrange interpolation at extraction time,
+! the free-surface elevation above each GLL point (NGLLX, NGLLY, NGLLZ), used to turn
+! a source depth into mesh z at extraction time, and the medium tag ('elastic').
 !
 ! Idempotent: skips writing if the file already exists (another station run
 ! may have created it — coordinates are deterministic per element).
@@ -54,18 +57,12 @@
 
   use constants, only: CUSTOM_REAL,NGLLX,NGLLY,NGLLZ,IMAIN,MAX_STRING_LEN
 
-  use specfem_par, only: myrank
+  use specfem_par, only: myrank,ibool,xstore,ystore,zstore
 
   use shared_parameters, only: GF_DATABASE_PATH
 
-  use specfem_par_crustmantle, only: &
-    ibool => ibool_crust_mantle, &
-    xstore => xstore_crust_mantle, &
-    ystore => ystore_crust_mantle, &
-    zstore => zstore_crust_mantle
-
   use green_function_par, only: &
-    gf_nelem_local, gf_local_elements, gf_morton_hex, gf_center_xyz
+    gf_nelem_local, gf_local_elements, gf_morton_hex, gf_center_xyz, gf_elevation
 
   implicit none
 
@@ -76,6 +73,7 @@
   ! HDF5 identifiers
   integer(HID_T) :: fid, dspace_id, dset_id, aspace_id, attr_id
   integer(HSIZE_T), dimension(4) :: dims
+  integer(HSIZE_T), dimension(3) :: dims_elev
   integer(HSIZE_T), dimension(1) :: adim
 
   ! coordinate buffer for one element
@@ -96,6 +94,10 @@
   dims(2) = NGLLX
   dims(3) = NGLLY
   dims(4) = NGLLZ
+
+  dims_elev(1) = NGLLX
+  dims_elev(2) = NGLLY
+  dims_elev(3) = NGLLZ
 
   adim(1) = 1
 
@@ -166,6 +168,23 @@
     call h5dclose_f(dset_id, hdferr)
     call h5sclose_f(dspace_id, hdferr)
 
+    ! create dataset elevation (5, 5, 5): free-surface elevation above each GLL point
+    call h5screate_simple_f(3, dims_elev, dspace_id, hdferr)
+    if (CUSTOM_REAL == 4) then
+      call h5dcreate_f(fid, 'elevation', H5T_NATIVE_REAL, dspace_id, dset_id, hdferr)
+    else
+      call h5dcreate_f(fid, 'elevation', H5T_NATIVE_DOUBLE, dspace_id, dset_id, hdferr)
+    endif
+    if (hdferr /= 0) call exit_MPI(myrank, 'Error creating elevation dataset')
+    if (CUSTOM_REAL == 4) then
+      call h5dwrite_f(dset_id, H5T_NATIVE_REAL, gf_elevation(:,:,:,ielem), dims_elev, hdferr)
+    else
+      call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, gf_elevation(:,:,:,ielem), dims_elev, hdferr)
+    endif
+    if (hdferr /= 0) call exit_MPI(myrank, 'Error writing elevation dataset')
+    call h5dclose_f(dset_id, hdferr)
+    call h5sclose_f(dspace_id, hdferr)
+
     ! write centroid attributes for quick lookup
     call h5screate_simple_f(1, adim, aspace_id, hdferr)
     call h5acreate_f(fid, 'cx', H5T_NATIVE_DOUBLE, aspace_id, attr_id, hdferr)
@@ -188,11 +207,12 @@
     call h5aclose_f(attr_id, hdferr)
     call h5sclose_f(aspace_id, hdferr)
 
-    ! write morton_hex as attribute
-    call h5screate_f(H5S_SCALAR_F, aspace_id, hdferr)
-    call h5acreate_f(fid, 'morton_hex', H5T_NATIVE_CHARACTER, aspace_id, attr_id, hdferr)
-    call h5aclose_f(attr_id, hdferr)
-    call h5sclose_f(aspace_id, hdferr)
+    ! write morton_hex as attribute (16-character string)
+    ! note: globe creates this attribute without writing a value
+    call gf_write_attr_string(fid, 'morton_hex', gf_morton_hex(ielem))
+
+    ! medium tag: only elastic elements are stored in this format version
+    call gf_write_attr_string(fid, 'medium', 'elastic')
 
     call h5fclose_f(fid, hdferr)
 
@@ -222,44 +242,39 @@
 ! Writes the shared mesh info file:
 !   {GF_DATABASE_PATH}/mesh_info.h5
 !
-! Contains topography (ibathy_topo) and ellipticity spline arrays needed
-! for geographic-to-Cartesian coordinate conversion at extraction time.
+! Attributes only (flavor 'cartesian', format version 1): time axis, subsampling,
+! database period, NGLL, the coordinate convention (UTM zone, projection flag,
+! USE_SOURCES_RECEIVERS_Z) and the mesh bounding box used for the element ids.
 !
-! Written by rank 0 only. Idempotent: skips if file already exists.
+! Written by rank 0 only. If the file already exists, the current run is
+! checked against it and stops naming the first mismatching attribute.
 
 #ifdef USE_HDF5
   use hdf5
 
-  use constants, only: CUSTOM_REAL,NGLLX,IMAIN,MAX_STRING_LEN,NR_DENSITY
+  use constants, only: NGLLX,IMAIN,MAX_STRING_LEN
 
-  use specfem_par, only: myrank, NSTEP, DT, t0, &
-    ibathy_topo, NX_BATHY_VAL, NY_BATHY_VAL, &
-    nspl_ellip, rspl_ellip, ellipicity_spline, ellipicity_spline2, &
-    scale_displ
+  use specfem_par, only: myrank, NSTEP, DT, t0
 
   use shared_parameters, only: GF_DATABASE_PATH, GF_SUBSAMPLE_STEP, GF_BUFFER_SIZE, &
-    GF_NEIGHBOR_SHELLS, &
-    TOPOGRAPHY, ELLIPTICITY, GRAVITY, ROTATION, ATTENUATION, &
-    RESOLUTION_TOPO_FILE, R_PLANET
+    GF_NEIGHBOR_SHELLS, ATTENUATION, ANISOTROPY, NGNOD, &
+    UTM_PROJECTION_ZONE, SUPPRESS_UTM_PROJECTION, USE_SOURCES_RECEIVERS_Z
+
+  use green_function_par, only: gf_period, gf_bbox, GF_FORMAT_VERSION
 
   implicit none
 
   character(len=MAX_STRING_LEN) :: filepath
   logical :: file_exists
-  integer :: hdferr
+  integer :: hdferr, ier, i
 
   ! HDF5 identifiers
-  integer(HID_T) :: fid, dspace_id, dset_id, aspace_id, attr_id
-  integer(HSIZE_T), dimension(2) :: dims2
-  integer(HSIZE_T), dimension(1) :: dims1, adim
+  integer(HID_T) :: fid
 
-  ! attribute values
-  double precision :: attr_dp(1)
-  integer :: attr_int(1)
-
-  ! validation
-  double precision :: existing_dt(1)
-  integer :: existing_nstep(1), existing_subsample(1)
+  ! values of an existing file
+  character(len=32) :: str_val
+  integer :: ival(1)
+  double precision :: dval(6), rel
 
   if (myrank /= 0) return
 
@@ -269,25 +284,19 @@
 
   filepath = trim(GF_DATABASE_PATH) // '/mesh_info.h5'
 
-  ! idempotent: skip if file already exists and is valid
   inquire(file=trim(filepath), exist=file_exists)
+
   if (file_exists) then
-    ! validate by trying to open and read a known attribute
     call h5fopen_f(trim(filepath), H5F_ACC_RDONLY_F, fid, hdferr)
 
     ! The file exists but will not open. When several stations' reciprocal
     ! runs are in flight at once this is the normal case rather than an
     ! error: another run created mesh_info.h5 moments ago and still holds
-    ! the HDF5 write lock on it, so our read fails with
-    ! "unable to lock file, errno = 11". Falling through to the recreate
-    ! path below would open it H5F_ACC_TRUNC_F, hit the same lock and abort
-    ! the run.
-    !
-    ! Skipping is safe because mesh_info.h5 describes the mesh and the
-    ! simulation parameters, not the station, so the run holding the lock is
-    ! writing exactly what we would have written. A file left corrupt by a
-    ! crashed run is not silently repaired here any more, but it is caught
-    ! when the database is opened for extraction.
+    ! the HDF5 write lock on it. Skipping is safe because mesh_info.h5
+    ! describes the mesh and the simulation parameters, not the station, so
+    ! the run holding the lock is writing exactly what we would have written.
+    ! A file left corrupt by a crashed run is caught when the database is
+    ! opened for extraction.
     if (hdferr /= 0) then
       write(IMAIN,*) 'Green function database: mesh_info.h5 is being written by a concurrent run, skipping'
       write(IMAIN,*)
@@ -295,294 +304,112 @@
       return
     endif
 
-    if (hdferr == 0) then
-      call h5aopen_f(fid, 'scale_displ', attr_id, hdferr)
-      if (hdferr == 0) then
-        call h5aclose_f(attr_id, hdferr)
+    ! validates that the current run matches the existing database
+    call gf_read_attr_string(fid, 'flavor', str_val, ier)
+    if (ier /= 0 .or. trim(str_val) /= 'cartesian') call gf_mesh_info_mismatch('flavor')
 
-        ! validate that simulation parameters match the current run
-        call h5aopen_f(fid, 'dt', attr_id, hdferr)
-        if (hdferr == 0) then
-          call h5aread_f(attr_id, H5T_NATIVE_DOUBLE, existing_dt, adim, hdferr)
-          call h5aclose_f(attr_id, hdferr)
-          if (abs(existing_dt(1) - DT) > 1.0d-12) then
-            call h5fclose_f(fid, hdferr)
-            write(IMAIN,*) 'ERROR: mesh_info.h5 has dt =', existing_dt(1), ' but current run has DT =', DT
-            write(IMAIN,*) 'Delete the existing mesh_info.h5 and restart.'
-            call flush_IMAIN()
-            call exit_MPI(myrank, 'mesh_info.h5 dt mismatch — delete and restart')
-          endif
-        endif
+    call gf_read_attr_int(fid, 'format_version', ival, 1, ier)
+    if (ier /= 0 .or. ival(1) /= GF_FORMAT_VERSION) call gf_mesh_info_mismatch('format_version')
 
-        call h5aopen_f(fid, 'nstep', attr_id, hdferr)
-        if (hdferr == 0) then
-          call h5aread_f(attr_id, H5T_NATIVE_INTEGER, existing_nstep, adim, hdferr)
-          call h5aclose_f(attr_id, hdferr)
-          if (existing_nstep(1) /= NSTEP) then
-            call h5fclose_f(fid, hdferr)
-            write(IMAIN,*) 'ERROR: mesh_info.h5 has nstep =', existing_nstep(1), ' but current run has NSTEP =', NSTEP
-            write(IMAIN,*) 'Delete the existing mesh_info.h5 and restart.'
-            call flush_IMAIN()
-            call exit_MPI(myrank, 'mesh_info.h5 nstep mismatch — delete and restart')
-          endif
-        endif
+    call gf_read_attr_dp(fid, 'dt', dval, 1, ier)
+    if (ier /= 0 .or. abs(dval(1) - DT) > 1.0d-12) call gf_mesh_info_mismatch('dt')
 
-        call h5aopen_f(fid, 'subsample_step', attr_id, hdferr)
-        if (hdferr == 0) then
-          call h5aread_f(attr_id, H5T_NATIVE_INTEGER, existing_subsample, adim, hdferr)
-          call h5aclose_f(attr_id, hdferr)
-          if (existing_subsample(1) /= GF_SUBSAMPLE_STEP) then
-            call h5fclose_f(fid, hdferr)
-            write(IMAIN,*) 'ERROR: mesh_info.h5 has subsample_step =', existing_subsample(1), &
-                           ' but current run has GF_SUBSAMPLE_STEP =', GF_SUBSAMPLE_STEP
-            write(IMAIN,*) 'Delete the existing mesh_info.h5 and restart.'
-            call flush_IMAIN()
-            call exit_MPI(myrank, 'mesh_info.h5 subsample_step mismatch — delete and restart')
-          endif
-        endif
+    call gf_read_attr_int(fid, 'nstep', ival, 1, ier)
+    if (ier /= 0 .or. ival(1) /= NSTEP) call gf_mesh_info_mismatch('nstep')
 
-        call h5fclose_f(fid, hdferr)
-        write(IMAIN,*) 'Green function database: mesh_info.h5 already exists, skipping'
-        write(IMAIN,*)
-        call flush_IMAIN()
-        return
-      endif
-      call h5fclose_f(fid, hdferr)
-    endif
-    ! file exists but is corrupt/incomplete — remove and recreate
-    write(IMAIN,*) 'Green function database: mesh_info.h5 is corrupt, recreating'
+    call gf_read_attr_int(fid, 'subsample_step', ival, 1, ier)
+    if (ier /= 0 .or. ival(1) /= GF_SUBSAMPLE_STEP) call gf_mesh_info_mismatch('subsample_step')
+
+    call gf_read_attr_dp(fid, 't0', dval, 1, ier)
+    if (ier /= 0 .or. abs(dval(1) - t0) > 1.0d-6 * max(1.d0, abs(t0))) call gf_mesh_info_mismatch('t0')
+
+    call gf_read_attr_int(fid, 'ngllx', ival, 1, ier)
+    if (ier /= 0 .or. ival(1) /= NGLLX) call gf_mesh_info_mismatch('ngllx')
+
+    call gf_read_attr_dp(fid, 'gf_min_period', dval, 1, ier)
+    if (ier /= 0 .or. abs(dval(1) - gf_period) > 1.0d-6 * gf_period) call gf_mesh_info_mismatch('gf_min_period')
+
+    call gf_read_attr_int(fid, 'utm_projection_zone', ival, 1, ier)
+    if (ier /= 0 .or. ival(1) /= UTM_PROJECTION_ZONE) call gf_mesh_info_mismatch('utm_projection_zone')
+
+    call gf_read_attr_int(fid, 'suppress_utm_projection', ival, 1, ier)
+    if (ier /= 0 .or. ival(1) /= merge(1, 0, SUPPRESS_UTM_PROJECTION)) &
+      call gf_mesh_info_mismatch('suppress_utm_projection')
+
+    call gf_read_attr_int(fid, 'use_sources_receivers_z', ival, 1, ier)
+    if (ier /= 0 .or. ival(1) /= merge(1, 0, USE_SOURCES_RECEIVERS_Z)) &
+      call gf_mesh_info_mismatch('use_sources_receivers_z')
+
+    call gf_read_attr_dp(fid, 'bbox', dval, 6, ier)
+    if (ier /= 0) call gf_mesh_info_mismatch('bbox')
+    rel = 1.0d-6 * max(maxval(abs(gf_bbox)), 1.d0)
+    do i = 1, 6
+      if (abs(dval(i) - gf_bbox(i)) > rel) call gf_mesh_info_mismatch('bbox')
+    enddo
+
+    call h5fclose_f(fid, hdferr)
+    write(IMAIN,*) 'Green function database: mesh_info.h5 already exists and matches, skipping'
+    write(IMAIN,*)
     call flush_IMAIN()
+    return
   endif
 
-  ! create file
-  if (file_exists) then
-    ! recovery path: the file above was found to be corrupt or incomplete, so
-    ! deliberately replace it
-    call h5fcreate_f(trim(filepath), H5F_ACC_TRUNC_F, fid, hdferr)
-    if (hdferr /= 0) call exit_MPI(myrank, 'Error creating mesh_info.h5')
-  else
-    ! mesh_info.h5 is shared by every station's reciprocal run, so when
-    ! several of those run at once the inquire() above is a
-    ! time-of-check/time-of-use window. Create exclusively and let the first
-    ! writer win; the contents do not depend on the station. See the longer
-    ! note in gf_write_coordinates().
-    call h5fcreate_f(trim(filepath), H5F_ACC_EXCL_F, fid, hdferr)
-    if (hdferr /= 0) then
-      inquire(file=trim(filepath), exist=file_exists)
-      if (file_exists) then
-        write(IMAIN,*) 'Green function database: mesh_info.h5 written by a concurrent run, skipping'
-        write(IMAIN,*)
-        call flush_IMAIN()
-        return
-      endif
-      call exit_MPI(myrank, 'Error creating mesh_info.h5')
+  ! mesh_info.h5 is shared by every station's reciprocal run, so when
+  ! several of those run at once the inquire() above is a
+  ! time-of-check/time-of-use window. Create exclusively and let the first
+  ! writer win; the contents do not depend on the station. See the longer
+  ! note in gf_write_coordinates().
+  call h5fcreate_f(trim(filepath), H5F_ACC_EXCL_F, fid, hdferr)
+  if (hdferr /= 0) then
+    inquire(file=trim(filepath), exist=file_exists)
+    if (file_exists) then
+      write(IMAIN,*) 'Green function database: mesh_info.h5 written by a concurrent run, skipping'
+      write(IMAIN,*)
+      call flush_IMAIN()
+      return
     endif
+    call exit_MPI(myrank, 'Error creating mesh_info.h5')
   endif
 
-  adim(1) = 1
+  ! database identity
+  call gf_write_attr_string(fid, 'flavor', 'cartesian')
+  call gf_write_attr_int(fid, 'format_version', (/ GF_FORMAT_VERSION /), 1)
 
-  ! write scale_displ
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'scale_displ', H5T_NATIVE_DOUBLE, aspace_id, attr_id, hdferr)
-  attr_dp(1) = scale_displ
-  call h5awrite_f(attr_id, H5T_NATIVE_DOUBLE, attr_dp, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
-
-  ! write R_PLANET
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'R_PLANET', H5T_NATIVE_DOUBLE, aspace_id, attr_id, hdferr)
-  attr_dp(1) = R_PLANET
-  call h5awrite_f(attr_id, H5T_NATIVE_DOUBLE, attr_dp, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
-
-  ! topography flag
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'TOPOGRAPHY', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-  if (TOPOGRAPHY) then
-    attr_int(1) = 1
-  else
-    attr_int(1) = 0
-  endif
-  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
-
-  ! ellipticity flag
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'ELLIPTICITY', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-  if (ELLIPTICITY) then
-    attr_int(1) = 1
-  else
-    attr_int(1) = 0
-  endif
-  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
+  ! kept from globe so that the reader's scaling code stays the same (SI units)
+  call gf_write_attr_dp(fid, 'scale_displ', (/ 1.d0 /), 1)
 
   ! simulation parameters
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'dt', H5T_NATIVE_DOUBLE, aspace_id, attr_id, hdferr)
-  attr_dp(1) = DT
-  call h5awrite_f(attr_id, H5T_NATIVE_DOUBLE, attr_dp, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
+  call gf_write_attr_dp(fid, 'dt', (/ DT /), 1)
 
   ! t0: time of the first time step relative to the source origin.
   ! The simulation time axis is timeval(it) = (it-1)*DT - t0, so the first
-  ! stored (subsampled) sample sits at -t0 + (first_snap-1)*DT. The GF
-  ! reconstruction needs t0 to place its trace on an absolute time axis that
-  ! is consistent with a forward simulation; storing it here makes the
-  ! database self-contained (no need to parse output_solver.txt).
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 't0', H5T_NATIVE_DOUBLE, aspace_id, attr_id, hdferr)
-  attr_dp(1) = t0
-  call h5awrite_f(attr_id, H5T_NATIVE_DOUBLE, attr_dp, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
+  ! stored (subsampled) sample sits at -t0 + (first_snap-1)*DT.
+  call gf_write_attr_dp(fid, 't0', (/ t0 /), 1)
 
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'nstep', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-  attr_int(1) = NSTEP
-  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
+  call gf_write_attr_int(fid, 'nstep', (/ NSTEP /), 1)
+  call gf_write_attr_int(fid, 'nt_subsampled', (/ NSTEP / GF_SUBSAMPLE_STEP /), 1)
+  call gf_write_attr_int(fid, 'subsample_step', (/ GF_SUBSAMPLE_STEP /), 1)
+  call gf_write_attr_int(fid, 'buffer_size', (/ GF_BUFFER_SIZE /), 1)
+  call gf_write_attr_int(fid, 'neighbor_shells', (/ GF_NEIGHBOR_SHELLS /), 1)
+  call gf_write_attr_int(fid, 'ngllx', (/ NGLLX /), 1)
+  call gf_write_attr_dp(fid, 'gf_min_period', (/ gf_period /), 1)
 
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'nt_subsampled', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-  attr_int(1) = NSTEP / GF_SUBSAMPLE_STEP
-  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
+  ! coordinate convention
+  call gf_write_attr_int(fid, 'utm_projection_zone', (/ UTM_PROJECTION_ZONE /), 1)
+  call gf_write_attr_int(fid, 'suppress_utm_projection', (/ merge(1, 0, SUPPRESS_UTM_PROJECTION) /), 1)
+  call gf_write_attr_int(fid, 'use_sources_receivers_z', (/ merge(1, 0, USE_SOURCES_RECEIVERS_Z) /), 1)
+  call gf_write_attr_dp(fid, 'bbox', gf_bbox, 6)
 
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'subsample_step', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-  attr_int(1) = GF_SUBSAMPLE_STEP
-  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
-
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'buffer_size', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-  attr_int(1) = GF_BUFFER_SIZE
-  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
-
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'neighbor_shells', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-  attr_int(1) = GF_NEIGHBOR_SHELLS
-  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
-
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'ngllx', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-  attr_int(1) = NGLLX
-  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
-
-  ! physics flags
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'rotation', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-  attr_int(1) = merge(1, 0, ROTATION)
-  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
-
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'attenuation', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-  attr_int(1) = merge(1, 0, ATTENUATION)
-  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
-
-  call h5screate_simple_f(1, adim, aspace_id, hdferr)
-  call h5acreate_f(fid, 'gravity', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-  attr_int(1) = merge(1, 0, GRAVITY)
-  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-  call h5aclose_f(attr_id, hdferr)
-  call h5sclose_f(aspace_id, hdferr)
-
-  ! topography data
-  if (TOPOGRAPHY) then
-    ! NX_BATHY, NY_BATHY attributes
-    call h5screate_simple_f(1, adim, aspace_id, hdferr)
-    call h5acreate_f(fid, 'NX_BATHY', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-    attr_int(1) = NX_BATHY_VAL
-    call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-    call h5aclose_f(attr_id, hdferr)
-    call h5sclose_f(aspace_id, hdferr)
-
-    call h5screate_simple_f(1, adim, aspace_id, hdferr)
-    call h5acreate_f(fid, 'NY_BATHY', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-    attr_int(1) = NY_BATHY_VAL
-    call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-    call h5aclose_f(attr_id, hdferr)
-    call h5sclose_f(aspace_id, hdferr)
-
-    call h5screate_simple_f(1, adim, aspace_id, hdferr)
-    call h5acreate_f(fid, 'RESOLUTION_TOPO_FILE', H5T_NATIVE_DOUBLE, aspace_id, attr_id, hdferr)
-    attr_dp(1) = RESOLUTION_TOPO_FILE
-    call h5awrite_f(attr_id, H5T_NATIVE_DOUBLE, attr_dp, adim, hdferr)
-    call h5aclose_f(attr_id, hdferr)
-    call h5sclose_f(aspace_id, hdferr)
-
-    ! ibathy_topo dataset (NX_BATHY, NY_BATHY)
-    dims2(1) = NX_BATHY_VAL
-    dims2(2) = NY_BATHY_VAL
-    call h5screate_simple_f(2, dims2, dspace_id, hdferr)
-    call h5dcreate_f(fid, 'ibathy_topo', H5T_NATIVE_INTEGER, dspace_id, dset_id, hdferr)
-    if (hdferr /= 0) call exit_MPI(myrank, 'Error creating ibathy_topo dataset')
-    call h5dwrite_f(dset_id, H5T_NATIVE_INTEGER, ibathy_topo, dims2, hdferr)
-    if (hdferr /= 0) call exit_MPI(myrank, 'Error writing ibathy_topo dataset')
-    call h5dclose_f(dset_id, hdferr)
-    call h5sclose_f(dspace_id, hdferr)
-  endif
-
-  ! ellipticity data
-  if (ELLIPTICITY) then
-    ! nspl attribute
-    call h5screate_simple_f(1, adim, aspace_id, hdferr)
-    call h5acreate_f(fid, 'nspl', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-    attr_int(1) = nspl_ellip
-    call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-    call h5aclose_f(attr_id, hdferr)
-    call h5sclose_f(aspace_id, hdferr)
-
-    ! rspl dataset
-    dims1(1) = nspl_ellip
-    call h5screate_simple_f(1, dims1, dspace_id, hdferr)
-    call h5dcreate_f(fid, 'rspl', H5T_NATIVE_DOUBLE, dspace_id, dset_id, hdferr)
-    call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, rspl_ellip(1:nspl_ellip), dims1, hdferr)
-    call h5dclose_f(dset_id, hdferr)
-    call h5sclose_f(dspace_id, hdferr)
-
-    ! ellipicity_spline dataset
-    dims1(1) = nspl_ellip
-    call h5screate_simple_f(1, dims1, dspace_id, hdferr)
-    call h5dcreate_f(fid, 'ellipicity_spline', H5T_NATIVE_DOUBLE, dspace_id, dset_id, hdferr)
-    call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, ellipicity_spline(1:nspl_ellip), dims1, hdferr)
-    call h5dclose_f(dset_id, hdferr)
-    call h5sclose_f(dspace_id, hdferr)
-
-    ! ellipicity_spline2 dataset
-    dims1(1) = nspl_ellip
-    call h5screate_simple_f(1, dims1, dspace_id, hdferr)
-    call h5dcreate_f(fid, 'ellipicity_spline2', H5T_NATIVE_DOUBLE, dspace_id, dset_id, hdferr)
-    call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, ellipicity_spline2(1:nspl_ellip), dims1, hdferr)
-    call h5dclose_f(dset_id, hdferr)
-    call h5sclose_f(dspace_id, hdferr)
-  endif
+  ! informational
+  call gf_write_attr_int(fid, 'attenuation', (/ merge(1, 0, ATTENUATION) /), 1)
+  call gf_write_attr_int(fid, 'anisotropy', (/ merge(1, 0, ANISOTROPY) /), 1)
+  call gf_write_attr_int(fid, 'ngnod', (/ NGNOD /), 1)
 
   call h5fclose_f(fid, hdferr)
 
   write(IMAIN,*) 'Green function database: mesh_info.h5 written'
-  if (TOPOGRAPHY) write(IMAIN,*) '  ibathy_topo: ', NX_BATHY_VAL, ' x ', NY_BATHY_VAL
-  if (ELLIPTICITY) write(IMAIN,*) '  ellipticity splines: nspl = ', nspl_ellip
-  write(IMAIN,*) '  scale_displ = ', scale_displ
+  write(IMAIN,*) '  flavor = cartesian, format version = ', GF_FORMAT_VERSION
+  write(IMAIN,*) '  database period = ', sngl(gf_period), ' s'
   write(IMAIN,*)
   call flush_IMAIN()
 
@@ -597,12 +424,205 @@
 !-------------------------------------------------------------------------------------------------
 !
 
+  subroutine gf_mesh_info_mismatch(name)
+
+! Stops when an existing mesh_info.h5 does not match the current run.
+
+  use constants, only: IMAIN
+  use specfem_par, only: myrank
+
+  implicit none
+
+  character(len=*), intent(in) :: name
+
+  write(IMAIN,*) 'ERROR: the existing mesh_info.h5 does not match the current run in attribute: ', trim(name)
+  write(IMAIN,*) 'All reciprocal simulations writing into one database must use the same mesh and simulation'
+  write(IMAIN,*) 'parameters. Use another GF_DATABASE_PATH or delete the existing database and restart.'
+  call flush_IMAIN()
+  print *,'Error: mesh_info.h5 mismatch in attribute: ', trim(name)
+  call exit_MPI(myrank, 'mesh_info.h5 mismatch, see output_solver.txt')
+
+  end subroutine gf_mesh_info_mismatch
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+! small HDF5 attribute helpers (1-D arrays of native integers/doubles, fixed-length strings),
+! only built with HDF5
+!
+
+#ifdef USE_HDF5
+
+  subroutine gf_write_attr_dp(loc_id, name, values, n)
+
+  use hdf5
+  implicit none
+  integer(HID_T), intent(in) :: loc_id
+  character(len=*), intent(in) :: name
+  integer, intent(in) :: n
+  double precision, dimension(n), intent(in) :: values
+  integer(HID_T) :: aspace_id, attr_id
+  integer(HSIZE_T), dimension(1) :: adim
+  integer :: hdferr
+  adim(1) = n
+  call h5screate_simple_f(1, adim, aspace_id, hdferr)
+  call h5acreate_f(loc_id, trim(name), H5T_NATIVE_DOUBLE, aspace_id, attr_id, hdferr)
+  if (hdferr /= 0) stop 'Error creating HDF5 attribute in gf_write_attr_dp'
+  call h5awrite_f(attr_id, H5T_NATIVE_DOUBLE, values, adim, hdferr)
+  call h5aclose_f(attr_id, hdferr)
+  call h5sclose_f(aspace_id, hdferr)
+
+  end subroutine gf_write_attr_dp
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_write_attr_int(loc_id, name, values, n)
+
+  use hdf5
+  implicit none
+  integer(HID_T), intent(in) :: loc_id
+  character(len=*), intent(in) :: name
+  integer, intent(in) :: n
+  integer, dimension(n), intent(in) :: values
+  integer(HID_T) :: aspace_id, attr_id
+  integer(HSIZE_T), dimension(1) :: adim
+  integer :: hdferr
+  adim(1) = n
+  call h5screate_simple_f(1, adim, aspace_id, hdferr)
+  call h5acreate_f(loc_id, trim(name), H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
+  if (hdferr /= 0) stop 'Error creating HDF5 attribute in gf_write_attr_int'
+  call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, values, adim, hdferr)
+  call h5aclose_f(attr_id, hdferr)
+  call h5sclose_f(aspace_id, hdferr)
+
+  end subroutine gf_write_attr_int
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_write_attr_string(loc_id, name, val)
+
+! scalar fixed-length string attribute
+
+  use hdf5
+  implicit none
+  integer(HID_T), intent(in) :: loc_id
+  character(len=*), intent(in) :: name, val
+  integer(HID_T) :: aspace_id, attr_id, type_id
+  integer(HSIZE_T), dimension(1) :: adim
+  integer(SIZE_T) :: slen
+  integer :: hdferr
+  adim(1) = 1
+  slen = int(len_trim(val), kind=SIZE_T)
+  call h5tcopy_f(H5T_FORTRAN_S1, type_id, hdferr)
+  call h5tset_size_f(type_id, slen, hdferr)
+  call h5screate_f(H5S_SCALAR_F, aspace_id, hdferr)
+  call h5acreate_f(loc_id, trim(name), type_id, aspace_id, attr_id, hdferr)
+  if (hdferr /= 0) stop 'Error creating HDF5 attribute in gf_write_attr_string'
+  call h5awrite_f(attr_id, type_id, trim(val), adim, hdferr)
+  call h5aclose_f(attr_id, hdferr)
+  call h5sclose_f(aspace_id, hdferr)
+  call h5tclose_f(type_id, hdferr)
+
+  end subroutine gf_write_attr_string
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_read_attr_dp(loc_id, name, values, n, ier)
+
+  use hdf5
+  implicit none
+  integer(HID_T), intent(in) :: loc_id
+  character(len=*), intent(in) :: name
+  integer, intent(in) :: n
+  double precision, dimension(n), intent(out) :: values
+  integer, intent(out) :: ier
+  integer(HID_T) :: attr_id
+  integer(HSIZE_T), dimension(1) :: adim
+  values(:) = 0.d0
+  adim(1) = n
+  call h5aopen_f(loc_id, trim(name), attr_id, ier)
+  if (ier /= 0) return
+  call h5aread_f(attr_id, H5T_NATIVE_DOUBLE, values, adim, ier)
+  call h5aclose_f(attr_id, ier)
+
+  end subroutine gf_read_attr_dp
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_read_attr_int(loc_id, name, values, n, ier)
+
+  use hdf5
+  implicit none
+  integer(HID_T), intent(in) :: loc_id
+  character(len=*), intent(in) :: name
+  integer, intent(in) :: n
+  integer, dimension(n), intent(out) :: values
+  integer, intent(out) :: ier
+  integer(HID_T) :: attr_id
+  integer(HSIZE_T), dimension(1) :: adim
+  values(:) = 0
+  adim(1) = n
+  call h5aopen_f(loc_id, trim(name), attr_id, ier)
+  if (ier /= 0) return
+  call h5aread_f(attr_id, H5T_NATIVE_INTEGER, values, adim, ier)
+  call h5aclose_f(attr_id, ier)
+
+  end subroutine gf_read_attr_int
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_read_attr_string(loc_id, name, val, ier)
+
+  use hdf5
+  implicit none
+  integer(HID_T), intent(in) :: loc_id
+  character(len=*), intent(in) :: name
+  character(len=*), intent(out) :: val
+  integer, intent(out) :: ier
+  integer(HID_T) :: attr_id, type_id
+  integer(HSIZE_T), dimension(1) :: adim
+  integer(SIZE_T) :: slen
+  integer :: hdferr
+  val = ''
+  adim(1) = 1
+  call h5aopen_f(loc_id, trim(name), attr_id, ier)
+  if (ier /= 0) return
+  call h5aget_type_f(attr_id, type_id, ier)
+  call h5tget_size_f(type_id, slen, ier)
+  if (ier == 0 .and. slen <= int(len(val), kind=SIZE_T)) then
+    call h5aread_f(attr_id, type_id, val(1:int(slen)), adim, ier)
+  else
+    ier = 1
+  endif
+  call h5tclose_f(type_id, hdferr)
+  call h5aclose_f(attr_id, hdferr)
+
+  end subroutine gf_read_attr_string
+
+#endif
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
   subroutine gf_write_station_metadata()
 
 ! Writes per-station metadata file:
 !   {GF_DATABASE_PATH}/stations/{net}.{sta}.h5
 !
-! Contains station-specific info, STF array, and source parameters.
+! Contains station-specific info, STF array, source parameters and completion flags.
+! The station position is stored as given in the FORCESOLUTION (latorUTM,
+! longorUTM, depth; attribute names kept from globe) and as located mesh x/y/z.
 ! Simulation-wide parameters are in mesh_info.h5.
 ! Written by rank 0. Creates the file on first component run,
 ! skips if it already exists (idempotent — station info is the same across N/E/Z runs).
@@ -620,7 +640,7 @@
   use green_function_par, only: &
     gf_network_name, gf_station_name, &
     gf_hdur, gf_f_cutoff, gf_stf, &
-    gf_station_lat, gf_station_lon, gf_station_depth
+    gf_station_lat, gf_station_lon, gf_station_depth, gf_station_xyz
 
   implicit none
 
@@ -644,9 +664,8 @@
 
   ! create stations directory
   dirpath = trim(GF_DATABASE_PATH) // '/stations'
-  ! note: uses the system_command() wrapper, system() is a non-standard GNU extension
   command = 'mkdir -p ' // trim(dirpath)
-  call system_command(command)
+  call execute_command_line(trim(command))
 
   filepath = trim(dirpath) // '/' // &
              trim(gf_network_name) // '.' // trim(gf_station_name) // '.h5'
@@ -682,6 +701,11 @@
     call h5awrite_f(attr_id, H5T_NATIVE_DOUBLE, attr_dp, adim, hdferr)
     call h5aclose_f(attr_id, hdferr)
     call h5sclose_f(aspace_id, hdferr)
+
+    ! located mesh coordinates of the station force (m)
+    call gf_write_attr_dp(fid, 'x', gf_station_xyz(1:1), 1)
+    call gf_write_attr_dp(fid, 'y', gf_station_xyz(2:2), 1)
+    call gf_write_attr_dp(fid, 'z', gf_station_xyz(3:3), 1)
 
     ! STF parameters
     call h5screate_simple_f(1, adim, aspace_id, hdferr)
@@ -725,6 +749,12 @@
     call h5dclose_f(dset_id, hdferr)
     call h5sclose_f(dspace_id, hdferr)
 
+    ! completion tracking attributes (set by gf_update_completion_flags)
+    call gf_write_attr_int(fid, 'computed_N', (/ 0 /), 1)
+    call gf_write_attr_int(fid, 'computed_E', (/ 0 /), 1)
+    call gf_write_attr_int(fid, 'computed_Z', (/ 0 /), 1)
+    call gf_write_attr_int(fid, 'computed_ALL', (/ 0 /), 1)
+
     call h5fclose_f(fid, hdferr)
 
     write(IMAIN,*) 'Green function database: station metadata created'
@@ -753,8 +783,9 @@
 ! Updates completion flags on both the per-station metadata file and
 ! the per-element displacement files after successful data writing.
 !
-! Sets computed_N, computed_E, or computed_Z = 1 for the current force component.
-! Called from gf_finalize_hdf5() after all data has been flushed.
+! Sets computed_N, computed_E, or computed_Z = 1 for the current force component,
+! and computed_ALL = 1 once all three are set.
+! Called from gf_finalize_hdf5() on every rank after all data has been flushed.
 ! Rank 0 updates the station metadata file; each rank updates its own element files.
 
 #ifdef USE_HDF5
@@ -775,13 +806,9 @@
   integer :: ielem, hdferr
   character(len=MAX_STRING_LEN) :: filepath
   character(len=16) :: comp_attr_name
-  integer :: attr_int(1), comp_N, comp_E, comp_Z
-  integer(HSIZE_T), dimension(1) :: adim
 
   ! HDF5 identifiers
-  integer(HID_T) :: fid, attr_id, aspace_id
-
-  adim(1) = 1
+  integer(HID_T) :: fid
 
   ! determine attribute name for current component
   select case (gf_force_component)
@@ -789,9 +816,12 @@
       comp_attr_name = 'computed_N'
     case (2)
       comp_attr_name = 'computed_E'
-    case (3)
+    case default
       comp_attr_name = 'computed_Z'
   end select
+
+  ! initialize HDF5 Fortran interface (reference-counted; ranks without elements did not open it yet)
+  call h5open_f(hdferr)
 
   ! update per-element station files
   do ielem = 1, gf_nelem_local
@@ -802,55 +832,24 @@
     call h5fopen_f(trim(filepath), H5F_ACC_RDWR_F, fid, hdferr)
     if (hdferr /= 0) cycle
 
-    ! delete old attribute and write new value = 1
-    call h5adelete_f(fid, trim(comp_attr_name), hdferr)
-    call h5screate_simple_f(1, adim, aspace_id, hdferr)
-    call h5acreate_f(fid, trim(comp_attr_name), H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-    attr_int(1) = 1
-    call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-    call h5aclose_f(attr_id, hdferr)
-    call h5sclose_f(aspace_id, hdferr)
-
-    ! check if all components are done
-    comp_N = 0; comp_E = 0; comp_Z = 0
-
-    call h5aopen_f(fid, 'computed_N', attr_id, hdferr)
-    if (hdferr == 0) then
-      call h5aread_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-      comp_N = attr_int(1)
-      call h5aclose_f(attr_id, hdferr)
-    endif
-
-    call h5aopen_f(fid, 'computed_E', attr_id, hdferr)
-    if (hdferr == 0) then
-      call h5aread_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-      comp_E = attr_int(1)
-      call h5aclose_f(attr_id, hdferr)
-    endif
-
-    call h5aopen_f(fid, 'computed_Z', attr_id, hdferr)
-    if (hdferr == 0) then
-      call h5aread_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-      comp_Z = attr_int(1)
-      call h5aclose_f(attr_id, hdferr)
-    endif
-
-    ! set computed_ALL if all three are done
-    if (comp_N == 1 .and. comp_E == 1 .and. comp_Z == 1) then
-      ! delete existing computed_ALL if present
-      call h5adelete_f(fid, 'computed_ALL', hdferr)
-      call h5screate_simple_f(1, adim, aspace_id, hdferr)
-      call h5acreate_f(fid, 'computed_ALL', H5T_NATIVE_INTEGER, aspace_id, attr_id, hdferr)
-      attr_int(1) = 1
-      call h5awrite_f(attr_id, H5T_NATIVE_INTEGER, attr_int, adim, hdferr)
-      call h5aclose_f(attr_id, hdferr)
-      call h5sclose_f(aspace_id, hdferr)
-    endif
+    call gf_set_completion_flag(fid, comp_attr_name)
 
     call h5fclose_f(fid, hdferr)
   enddo
 
+  ! update station metadata file
   if (myrank == 0) then
+    filepath = trim(GF_DATABASE_PATH) // '/stations/' // &
+               trim(gf_network_name) // '.' // trim(gf_station_name) // '.h5'
+
+    call h5fopen_f(trim(filepath), H5F_ACC_RDWR_F, fid, hdferr)
+    if (hdferr == 0) then
+      call gf_set_completion_flag(fid, comp_attr_name)
+      call h5fclose_f(fid, hdferr)
+    else
+      write(IMAIN,*) 'Warning: could not open station metadata file to set completion flag: ', trim(filepath)
+    endif
+
     write(IMAIN,*) 'Green function database: completion flags updated'
     write(IMAIN,*) '  component: ', trim(comp_attr_name), ' = 1'
     write(IMAIN,*)
@@ -863,3 +862,44 @@
 #endif
 
   end subroutine gf_update_completion_flags
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+#ifdef USE_HDF5
+  subroutine gf_set_completion_flag(fid, comp_attr_name)
+
+! Sets the attribute comp_attr_name = 1 on an open file, and computed_ALL = 1
+! if computed_N, computed_E and computed_Z are all set.
+
+  use hdf5
+
+  implicit none
+
+  integer(HID_T), intent(in) :: fid
+  character(len=*), intent(in) :: comp_attr_name
+
+  integer :: hdferr, ier
+  integer :: attr_int(1), comp_N, comp_E, comp_Z
+
+  ! delete old attribute and write new value = 1
+  call h5adelete_f(fid, trim(comp_attr_name), hdferr)
+  call gf_write_attr_int(fid, trim(comp_attr_name), (/ 1 /), 1)
+
+  ! check if all components are done
+  call gf_read_attr_int(fid, 'computed_N', attr_int, 1, ier)
+  comp_N = attr_int(1)
+  call gf_read_attr_int(fid, 'computed_E', attr_int, 1, ier)
+  comp_E = attr_int(1)
+  call gf_read_attr_int(fid, 'computed_Z', attr_int, 1, ier)
+  comp_Z = attr_int(1)
+
+  ! set computed_ALL if all three are done
+  if (comp_N == 1 .and. comp_E == 1 .and. comp_Z == 1) then
+    call h5adelete_f(fid, 'computed_ALL', hdferr)
+    call gf_write_attr_int(fid, 'computed_ALL', (/ 1 /), 1)
+  endif
+
+  end subroutine gf_set_completion_flag
+#endif
