@@ -33,16 +33,18 @@
 
 ! Expands the set of tagged elements by GF_NEIGHBOR_SHELLS layers of neighbors.
 !
-! Local expansion uses the neighbors_xadj/neighbors_adjncy CSR adjacency
-! graph (within-rank). Cross-MPI expansion uses ibool_interfaces_ext_mesh to
-! find elements on neighboring ranks that share nodes with tagged boundary
-! elements. Both use the set of elements tagged at the start of the shell,
-! so that each shell adds exactly one layer.
+! Local expansion tags every element that shares a node with an element of
+! the current set (within-rank). Cross-MPI expansion uses
+! ibool_interfaces_ext_mesh to find elements on neighboring ranks that share
+! nodes with tagged boundary elements. Both use the set of elements tagged at
+! the start of the shell, so that each shell adds exactly one layer.
+!
+! Note: unlike globe's xadj/adjncy, the Cartesian neighbors_xadj/neighbors_adjncy
+!       arrays also contain the neighbors of neighbors (ADD_NEIGHBOR_OF_NEIGHBORS
+!       in setup_mesh_adjacency.f90, for the point search), so they are not used here.
 !
 ! Elements outside the elastic domain reached by the expansion are dropped
 ! (only elastic elements are stored).
-!
-! Must be called BEFORE neighbors_xadj/neighbors_adjncy are deallocated.
 
   use constants, only: IMAIN
 
@@ -52,8 +54,7 @@
     myrank, NPROC, &
     nspec => NSPEC_AB, &
     nglob => NGLOB_AB, &
-    ibool, &
-    neighbors_xadj, neighbors_adjncy
+    ibool
 
   use specfem_par, only: &
     num_interfaces_ext_mesh, &
@@ -111,8 +112,8 @@
     ! snapshot: which elements are tagged at the START of this layer
     tagged_snapshot(:) = ispec_tagged(:)
 
-    ! --- local expansion using neighbors_xadj/neighbors_adjncy ---
-    call gf_expand_local(nspec,tagged_snapshot,ispec_tagged,neighbors_xadj,neighbors_adjncy)
+    ! --- local expansion: elements sharing a node ---
+    call gf_expand_local(nspec,nglob,tagged_snapshot,ispec_tagged,ibool)
 
     ! --- cross-MPI expansion ---
     if (NPROC > 1) then
@@ -171,34 +172,59 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine gf_expand_local(nspec,tagged_snapshot,ispec_tagged,xadj,adjncy)
+  subroutine gf_expand_local(nspec,nglob,tagged_snapshot,ispec_tagged,ibool)
 
-! Expands tagged elements by one layer using the local xadj/adjncy CSR adjacency.
-! Uses a snapshot of the elements tagged at the start of the layer to avoid
-! chain expansion within a single layer.
+! Expands tagged elements by one layer within the rank: tags every element
+! with a corner node that belongs to an element tagged at the start of the
+! layer (tagged_snapshot), the same criterion as gf_expand_cross_mpi.
+
+  use constants, only: NGLLX,NGLLY,NGLLZ
+
+  use specfem_par, only: myrank
 
   implicit none
 
-  integer, intent(in) :: nspec
+  integer, intent(in) :: nspec, nglob
   logical, dimension(nspec), intent(in) :: tagged_snapshot
   logical, dimension(nspec), intent(inout) :: ispec_tagged
-  integer, dimension(nspec+1), intent(in) :: xadj
-  integer, dimension(*), intent(in) :: adjncy
+  integer, dimension(NGLLX,NGLLY,NGLLZ,nspec), intent(in) :: ibool
 
   ! local parameters
-  integer :: ispec, iadj, ineighbor
+  integer :: ispec, i, j, k, ier
+  logical, allocatable :: node_tagged(:)
+
+  ! marks all GLL nodes of the elements tagged at the start of this layer
+  allocate(node_tagged(nglob),stat=ier)
+  if (ier /= 0) call exit_MPI(myrank,'Error allocating node_tagged in gf_expand_local')
+  node_tagged(:) = .false.
 
   do ispec = 1, nspec
     if (.not. tagged_snapshot(ispec)) cycle
-
-    ! expand to all neighbors of this element
-    do iadj = xadj(ispec) + 1, xadj(ispec + 1)
-      ineighbor = adjncy(iadj)
-      if (ineighbor >= 1 .and. ineighbor <= nspec) then
-        ispec_tagged(ineighbor) = .true.
-      endif
+    do k = 1, NGLLZ
+      do j = 1, NGLLY
+        do i = 1, NGLLX
+          node_tagged(ibool(i,j,k,ispec)) = .true.
+        enddo
+      enddo
     enddo
   enddo
+
+  ! tags elements with a marked corner node
+  do ispec = 1, nspec
+    if (ispec_tagged(ispec)) cycle
+    if (node_tagged(ibool(1,1,1,ispec)) .or. &
+        node_tagged(ibool(NGLLX,1,1,ispec)) .or. &
+        node_tagged(ibool(NGLLX,NGLLY,1,ispec)) .or. &
+        node_tagged(ibool(1,NGLLY,1,ispec)) .or. &
+        node_tagged(ibool(1,1,NGLLZ,ispec)) .or. &
+        node_tagged(ibool(NGLLX,1,NGLLZ,ispec)) .or. &
+        node_tagged(ibool(NGLLX,NGLLY,NGLLZ,ispec)) .or. &
+        node_tagged(ibool(1,NGLLY,NGLLZ,ispec))) then
+      ispec_tagged(ispec) = .true.
+    endif
+  enddo
+
+  deallocate(node_tagged)
 
   end subroutine gf_expand_local
 
@@ -327,7 +353,7 @@
   do ispec = 1, nspec
     if (ispec_tagged(ispec)) cycle  ! already tagged
 
-    ! check 8 corner nodes (sufficient for adjacency — same as xadj/adjncy)
+    ! check 8 corner nodes (same criterion as gf_expand_local)
     if (node_is_shared(ibool(1,1,1,ispec)) .or. &
         node_is_shared(ibool(NGLLX,1,1,ispec)) .or. &
         node_is_shared(ibool(NGLLX,NGLLY,1,ispec)) .or. &
