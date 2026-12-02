@@ -39,6 +39,10 @@
   ! note: the Butterworth-filtered STF (gf_stf) is precomputed earlier in
   !       prepare_timerun(), before prepare_GPU() builds the local source arrays.
 
+  ! write shared mesh info file (rank 0), or check this run against an existing one;
+  ! done first so that a mismatching run stops before it writes anything into the database
+  call gf_write_mesh_info()
+
   ! compute Morton codes from element center coordinates
   call gf_compute_morton_codes()
 
@@ -50,9 +54,6 @@
 
   ! write per-element coordinate files (idempotent — skips if exists)
   call gf_write_coordinates()
-
-  ! write shared mesh info file (rank 0; checks an existing file against this run)
-  call gf_write_mesh_info()
 
   ! write per-station metadata file (rank 0, create-or-skip)
   call gf_write_station_metadata()

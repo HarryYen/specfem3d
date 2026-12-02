@@ -282,6 +282,9 @@
   call h5open_f(hdferr)
   if (hdferr /= 0) call exit_MPI(myrank, 'Error initializing HDF5 in gf_write_mesh_info')
 
+  ! database directory (first writer into this database)
+  call execute_command_line('mkdir -p ' // trim(GF_DATABASE_PATH))
+
   filepath = trim(GF_DATABASE_PATH) // '/mesh_info.h5'
 
   inquire(file=trim(filepath), exist=file_exists)
