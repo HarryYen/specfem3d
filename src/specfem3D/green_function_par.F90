@@ -58,6 +58,7 @@ module green_function_par
   integer :: gf_nlocations = 0                                     ! total GF locations read
   ! location coords as in DATA/GF_LOCATIONS: latorUTM, longorUTM, depth (km, or z in m)
   double precision, dimension(:), allocatable :: gf_lat, gf_lon, gf_depth
+  integer, dimension(:), allocatable :: gf_location_line             ! line number in DATA/GF_LOCATIONS
   integer, dimension(:), allocatable :: gf_ispec_selected          ! element index per location
   integer, dimension(:), allocatable :: gf_islice_selected         ! MPI rank per location
   integer :: gf_nelem_local = 0                                    ! unique tagged elements on this rank
