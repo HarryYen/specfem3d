@@ -26,6 +26,7 @@ except ImportError:
     sys.exit(1)
 
 FORMAT_VERSION = 1
+# note: string tags (flavor, medium) are compared case-insensitively
 
 # name -> (kind, shape) ; kind 'i' integer, 'f' float64, 'S' string
 MESH_INFO_ATTRS = {
@@ -102,7 +103,7 @@ def check(db, require_complete):
         c.attrs(f, MESH_INFO_ATTRS, "mesh_info.h5")
         if c.errors:
             return c
-        if text(f.attrs["flavor"]).strip() != "cartesian":
+        if text(f.attrs["flavor"]).strip().lower() != "cartesian":
             c.fail(f"mesh_info.h5: flavor is '{text(f.attrs['flavor'])}', expected 'cartesian'")
         if scalar(f.attrs["format_version"]) != FORMAT_VERSION:
             c.fail(f"mesh_info.h5: format_version {scalar(f.attrs['format_version'])} != {FORMAT_VERSION}")
@@ -143,7 +144,7 @@ def check(db, require_complete):
                 c.attrs(f, COORD_ATTRS, where + "/coordinates.h5")
                 if "morton_hex" in f.attrs and text(f.attrs["morton_hex"]).strip() != ed.name:
                     c.fail(f"{where}/coordinates.h5: morton_hex '{text(f.attrs['morton_hex'])}' != directory name")
-                if "medium" in f.attrs and text(f.attrs["medium"]).strip() != "elastic":
+                if "medium" in f.attrs and text(f.attrs["medium"]).strip().lower() != "elastic":
                     c.fail(f"{where}/coordinates.h5: medium '{text(f.attrs['medium'])}' != 'elastic'")
         for sf in sorted(ed.glob("*.h5")):
             if sf.name == "coordinates.h5":

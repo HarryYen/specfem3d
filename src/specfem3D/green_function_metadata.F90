@@ -305,7 +305,9 @@
     endif
 
     ! validates that the current run matches the existing database
+    ! note: string tags are compared case-insensitively
     call gf_read_attr_string(fid, 'flavor', str_val, ier)
+    if (ier == 0) call gf_lowercase(str_val)
     if (ier /= 0 .or. trim(str_val) /= 'cartesian') call gf_mesh_info_mismatch('flavor')
 
     call gf_read_attr_int(fid, 'format_version', ival, 1, ier)
@@ -443,6 +445,28 @@
   call exit_MPI(myrank, 'mesh_info.h5 mismatch, see output_solver.txt')
 
   end subroutine gf_mesh_info_mismatch
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_lowercase(str)
+
+! Converts a string to lower case in place (string tags such as flavor and
+! medium are compared case-insensitively).
+
+  implicit none
+
+  character(len=*), intent(inout) :: str
+
+  integer :: i, ic
+
+  do i = 1, len(str)
+    ic = iachar(str(i:i))
+    if (ic >= iachar('A') .and. ic <= iachar('Z')) str(i:i) = achar(ic + 32)
+  enddo
+
+  end subroutine gf_lowercase
 
 !
 !-------------------------------------------------------------------------------------------------
