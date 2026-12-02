@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -37,6 +37,69 @@
 !----------------------------------------------------------------------
 !
 
+  subroutine gf_setup_period()
+
+! Sets the database period gf_period and, if requested, the automatic
+! subsample step.
+!
+! The database period is GF_MIN_PERIOD when positive, otherwise the solver's
+! own estimate min_resolved_period (computed by check_mesh_resolution() in
+! setup_GLL_points()). It plays the role of T_min_period in globe:
+!   h_db = gf_period / 10,  step = max(1, floor(gf_period / (20 DT))),  t0 >= gf_period / 2
+!
+! Called at the start of setup_sources_receivers(), before setup_sources(),
+! because setup_stf_constants() needs gf_period to set the start time t0.
+
+  use constants, only: IMAIN
+  use specfem_par, only: DT,myrank
+  use specfem_par_elastic, only: min_resolved_period
+  use shared_parameters, only: GF_MIN_PERIOD,GF_SUBSAMPLE_STEP
+  use green_function_par, only: gf_period
+
+  implicit none
+
+  if (GF_MIN_PERIOD > 0.d0) then
+    gf_period = GF_MIN_PERIOD
+  else
+    gf_period = dble(min_resolved_period)
+  endif
+
+  if (gf_period <= 0.d0) &
+    call exit_MPI(myrank,'Error: Green function database period is not positive, set GF_MIN_PERIOD > 0')
+
+  ! auto-compute GF_SUBSAMPLE_STEP if sentinel value 0
+  if (GF_SUBSAMPLE_STEP == 0) then
+    ! Nyquist constraint with 0.1x margin (10x oversampling):
+    !   step = floor(gf_period / (20 * DT))
+    GF_SUBSAMPLE_STEP = int(gf_period / (20.0d0 * DT))
+    if (GF_SUBSAMPLE_STEP < 1) GF_SUBSAMPLE_STEP = 1
+  endif
+
+  ! user output
+  if (myrank == 0) then
+    write(IMAIN,*)
+    write(IMAIN,*) 'Green function database:'
+    write(IMAIN,*) '  minimum period resolved by mesh: ', sngl(min_resolved_period), ' s'
+    if (GF_MIN_PERIOD > 0.d0) then
+      write(IMAIN,*) '  database period (GF_MIN_PERIOD): ', sngl(gf_period), ' s'
+      if (GF_MIN_PERIOD < dble(min_resolved_period)) then
+        write(IMAIN,*) '  WARNING: GF_MIN_PERIOD is below the minimum period resolved by the mesh,'
+        write(IMAIN,*) '           the mesh may not resolve the database source time function'
+      endif
+    else
+      write(IMAIN,*) '  database period (automatic):     ', sngl(gf_period), ' s'
+    endif
+    write(IMAIN,*) '  subsample step:                  ', GF_SUBSAMPLE_STEP
+    write(IMAIN,*)
+    call flush_IMAIN()
+  endif
+
+  end subroutine gf_setup_period
+
+!
+!----------------------------------------------------------------------
+!
+
   subroutine gf_compute_stf()
 
 ! Computes a Gaussian STF filtered with a Butterworth lowpass.
@@ -44,8 +107,8 @@
 
   use constants, only: IMAIN,PI,CUSTOM_REAL,MAX_STRING_LEN
   use specfem_par, only: DT,NSTEP,t0,myrank,OUTPUT_FILES
-  use shared_parameters, only: GF_SUBSAMPLE_STEP,T_min_period
-  use green_function_par, only: gf_stf,gf_f_cutoff,gf_hdur
+  use shared_parameters, only: GF_SUBSAMPLE_STEP
+  use green_function_par, only: gf_stf,gf_f_cutoff,gf_hdur,gf_period
 
   implicit none
 
@@ -62,11 +125,11 @@
   double precision, dimension(GF_FILTER_ORDER/2, 6) :: sos
   integer, parameter :: IOUT_STF = 71
 
-  ! set half-duration from mesh resolution: T_min_period / 10
+  ! set half-duration from the database period: gf_period / 10
   ! This keeps the Gaussian broadband while limiting unresolvable energy
-  ! (~14% above 1/T_min). The Butterworth lowpass handles anti-aliasing
+  ! (~14% above 1/gf_period). The Butterworth lowpass handles anti-aliasing
   ! for the subsampled output.
-  gf_hdur = T_min_period / 10.0d0
+  gf_hdur = gf_period / 10.0d0
 
   ! compute cutoff frequency: Nyquist of subsampled output
   gf_f_cutoff = 1.0d0 / (2.0d0 * DT * dble(GF_SUBSAMPLE_STEP))
@@ -131,7 +194,7 @@
     write(IMAIN,*) '  filter order:              ', GF_FILTER_ORDER
     write(IMAIN,*) '  subsample step:            ', GF_SUBSAMPLE_STEP
     write(IMAIN,*) '  subsampled Nyquist freq:   ', sngl(gf_f_cutoff), ' Hz'
-    write(IMAIN,*) '  mesh max frequency:        ', sngl(1.0d0/T_min_period), ' Hz'
+    write(IMAIN,*) '  database max frequency:    ', sngl(1.0d0/gf_period), ' Hz'
     write(IMAIN,*) '  STF peak value:            ', maxval(gf_stf)
     write(IMAIN,*)
   endif
