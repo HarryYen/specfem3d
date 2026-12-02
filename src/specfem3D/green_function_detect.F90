@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -32,29 +32,41 @@
 !
 ! Called after setup_sources() when GF_DATABASE_ENABLED = .true.
 ! At that point, comp_dir_vect_source_E/N/Z_UP have already been read
-! and broadcast to all ranks.
+! and broadcast to all ranks, and the force has been located.
+!
+! Note: the FORCESOLUTION gives the direction as E, N, Z_UP; the database
+!       stores the force components in the order N=1, E=2, Z=3 (as globe).
 
-  use constants, only: IIN,IMAIN,MAX_STRING_LEN,TINYVAL,mygroup
+  use constants, only: IIN,IMAIN,MAX_STRING_LEN,TINYVAL,IN_DATA_FILES
 
-  use shared_parameters, only: NSOURCES,NUMBER_OF_SIMULTANEOUS_RUNS
+  use shared_parameters, only: NSOURCES,HAS_FINITE_FAULT_SOURCE
 
-  use specfem_par, only: myrank, &
-    comp_dir_vect_source_E,comp_dir_vect_source_N,comp_dir_vect_source_Z_UP
+  use specfem_par, only: myrank,OUTPUT_FILES, &
+    comp_dir_vect_source_E,comp_dir_vect_source_N,comp_dir_vect_source_Z_UP, &
+    islice_selected_source,ispec_selected_source
+
+  use specfem_par_elastic, only: ispec_is_elastic
 
   use green_function_par, only: gf_force_component,gf_network_name,gf_station_name, &
-    gf_station_lat,gf_station_lon,gf_station_depth
+    gf_station_lat,gf_station_lon,gf_station_depth,gf_station_xyz
 
   implicit none
 
   ! local variables
-  character(len=MAX_STRING_LEN) :: string,header_line,FORCESOLUTION,path_to_add
+  character(len=MAX_STRING_LEN) :: string,header_line,FORCESOLUTION
   integer :: ier,idot,ipos
   logical :: has_N,has_E,has_Z
   integer :: ncomp
 
   ! validate: GF database requires exactly one source
-  if (NSOURCES /= 1) then
-    stop 'Error: GF_DATABASE_ENABLED requires exactly 1 source (NSOURCES must be 1)'
+  if (NSOURCES /= 1 .or. HAS_FINITE_FAULT_SOURCE) then
+    stop 'Error: GF_DATABASE_ENABLED requires exactly 1 source (NSOURCES must be 1, no finite-fault source)'
+  endif
+
+  ! the station force must be in an elastic element
+  if (myrank == islice_selected_source(1)) then
+    if (.not. ispec_is_elastic(ispec_selected_source(1))) &
+      call exit_MPI(myrank,'Error: GF_DATABASE_ENABLED requires the station force to be in an elastic element')
   endif
 
   ! detect force component from direction vectors (available on all ranks after broadcast)
@@ -81,11 +93,7 @@
 
   ! parse station identity from FORCESOLUTION header (rank 0 only, then broadcast)
   if (myrank == 0) then
-    FORCESOLUTION = 'DATA/FORCESOLUTION'
-    if (NUMBER_OF_SIMULTANEOUS_RUNS > 1 .and. mygroup >= 0) then
-      write(path_to_add,"('run',i4.4,'/')") mygroup + 1
-      FORCESOLUTION = path_to_add(1:len_trim(path_to_add))//FORCESOLUTION(1:len_trim(FORCESOLUTION))
-    endif
+    FORCESOLUTION = IN_DATA_FILES(1:len_trim(IN_DATA_FILES))//'FORCESOLUTION'
 
     open(unit=IIN,file=trim(FORCESOLUTION),status='old',action='read',iostat=ier)
     if (ier /= 0) then
@@ -134,6 +142,13 @@
 
     close(IIN)
 
+    ! mesh coordinates of the located force, as written by locate_source()
+    open(unit=IIN,file=trim(OUTPUT_FILES)//'/output_list_sources.txt',status='old',action='read',iostat=ier)
+    if (ier /= 0) stop 'Error opening output_list_sources.txt for GF station position'
+    read(IIN,*,iostat=ier) gf_station_xyz(1),gf_station_xyz(2),gf_station_xyz(3)
+    if (ier /= 0) stop 'Error reading output_list_sources.txt for GF station position'
+    close(IIN)
+
     ! extract station identity from the saved header line
     ! header format: "FORCE  IU.SJG" or "FORCE  001"
     ! skip the first 5 characters ("FORCE"), then trim leading spaces
@@ -149,12 +164,15 @@
       gf_network_name = ''
       gf_station_name = trim(string)
     endif
+    if (len_trim(gf_station_name) == 0) &
+      stop 'Error: GF_DATABASE_ENABLED requires a station name on the first FORCESOLUTION line (e.g. FORCE  NET.STA)'
 
     ! user output
     write(IMAIN,*)
     write(IMAIN,*) 'Green function database:'
     write(IMAIN,*) '  network: ', trim(gf_network_name)
     write(IMAIN,*) '  station: ', trim(gf_station_name)
+    write(IMAIN,*) '  located at (x,y,z): ', gf_station_xyz(:)
     if (gf_force_component == 1) then
       write(IMAIN,*) '  force component: N (1)'
     else if (gf_force_component == 2) then
@@ -167,10 +185,11 @@
   endif
 
   ! broadcast station identity and location to all ranks
-  call bcast_all_ch(gf_network_name, 8)
-  call bcast_all_ch(gf_station_name, 32)
+  call bcast_all_ch_array(gf_network_name, 1, 8)
+  call bcast_all_ch_array(gf_station_name, 1, 32)
   call bcast_all_singledp(gf_station_lat)
   call bcast_all_singledp(gf_station_lon)
   call bcast_all_singledp(gf_station_depth)
+  call bcast_all_dp(gf_station_xyz,3)
 
   end subroutine gf_detect_force_component
