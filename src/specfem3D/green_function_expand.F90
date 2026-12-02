@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -33,31 +33,36 @@
 
 ! Expands the set of tagged elements by GF_NEIGHBOR_SHELLS layers of neighbors.
 !
-! Local expansion uses the xadj/adjncy CSR adjacency graph (within-rank).
-! Cross-MPI expansion uses ibool_interfaces_crust_mantle to find elements
-! on neighboring ranks that share nodes with tagged boundary elements.
+! Local expansion uses the neighbors_xadj/neighbors_adjncy CSR adjacency
+! graph (within-rank). Cross-MPI expansion uses ibool_interfaces_ext_mesh to
+! find elements on neighboring ranks that share nodes with tagged boundary
+! elements. Both use the set of elements tagged at the start of the shell,
+! so that each shell adds exactly one layer.
 !
-! Must be called BEFORE xadj/adjncy are deallocated.
+! Elements outside the elastic domain reached by the expansion are dropped
+! (only elastic elements are stored).
+!
+! Must be called BEFORE neighbors_xadj/neighbors_adjncy are deallocated.
 
-  use constants_solver, only: IMAIN,NGLLX,NGLLY,NGLLZ,NPROCTOT_VAL,itag
+  use constants, only: IMAIN
 
   use shared_parameters, only: GF_NEIGHBOR_SHELLS
 
   use specfem_par, only: &
-    myrank, &
-    nspec => NSPEC_CRUST_MANTLE, &
-    nglob => NGLOB_CRUST_MANTLE, &
-    xadj, adjncy
+    myrank, NPROC, &
+    nspec => NSPEC_AB, &
+    nglob => NGLOB_AB, &
+    ibool, &
+    neighbors_xadj, neighbors_adjncy
 
   use specfem_par, only: &
-    num_interfaces_crust_mantle, &
-    max_nibool_interfaces_cm, &
-    my_neighbors_crust_mantle, &
-    nibool_interfaces_crust_mantle, &
-    ibool_interfaces_crust_mantle
+    num_interfaces_ext_mesh, &
+    max_nibool_interfaces_ext_mesh, &
+    my_neighbors_ext_mesh, &
+    nibool_interfaces_ext_mesh, &
+    ibool_interfaces_ext_mesh
 
-  use specfem_par_crustmantle, only: &
-    ibool => ibool_crust_mantle
+  use specfem_par_elastic, only: ispec_is_elastic
 
   use green_function_par, only: &
     gf_nelem_local, gf_local_elements
@@ -66,10 +71,10 @@
 
   ! local parameters
   integer :: ishell, ispec, j, ier
-  integer :: nelem_after
+  integer :: nelem_after, ndropped, ndropped_all
 
   ! boolean mask for tagged elements (O(n) deduplication)
-  logical, allocatable, dimension(:) :: ispec_tagged
+  logical, allocatable, dimension(:) :: ispec_tagged, tagged_snapshot
 
   ! nothing to do if no expansion requested or no local elements
   if (GF_NEIGHBOR_SHELLS <= 0) then
@@ -92,7 +97,7 @@
   endif
 
   ! build boolean mask from current tagged elements
-  allocate(ispec_tagged(nspec),stat=ier)
+  allocate(ispec_tagged(nspec),tagged_snapshot(nspec),stat=ier)
   if (ier /= 0) call exit_MPI(myrank,'Error allocating ispec_tagged in gf_expand_neighbors')
   ispec_tagged(:) = .false.
 
@@ -103,20 +108,37 @@
   ! expand by GF_NEIGHBOR_SHELLS layers
   do ishell = 1, GF_NEIGHBOR_SHELLS
 
-    ! --- local expansion using xadj/adjncy ---
-    call gf_expand_local(nspec,ispec_tagged,xadj,adjncy)
+    ! snapshot: which elements are tagged at the START of this layer
+    tagged_snapshot(:) = ispec_tagged(:)
+
+    ! --- local expansion using neighbors_xadj/neighbors_adjncy ---
+    call gf_expand_local(nspec,tagged_snapshot,ispec_tagged,neighbors_xadj,neighbors_adjncy)
 
     ! --- cross-MPI expansion ---
-    if (NPROCTOT_VAL > 1) then
-      call gf_expand_cross_mpi(nspec,nglob,ispec_tagged,ibool, &
-                               num_interfaces_crust_mantle, &
-                               max_nibool_interfaces_cm, &
-                               my_neighbors_crust_mantle, &
-                               nibool_interfaces_crust_mantle, &
-                               ibool_interfaces_crust_mantle)
+    if (NPROC > 1) then
+      call gf_expand_cross_mpi(nspec,nglob,tagged_snapshot,ispec_tagged,ibool, &
+                               num_interfaces_ext_mesh, &
+                               max_nibool_interfaces_ext_mesh, &
+                               my_neighbors_ext_mesh, &
+                               nibool_interfaces_ext_mesh, &
+                               ibool_interfaces_ext_mesh)
     endif
 
   enddo
+
+  ! drops elements outside the elastic domain (tagged elements are elastic, see gf_locate_elements)
+  ndropped = 0
+  do ispec = 1, nspec
+    if (ispec_tagged(ispec) .and. .not. ispec_is_elastic(ispec)) then
+      ispec_tagged(ispec) = .false.
+      ndropped = ndropped + 1
+    endif
+  enddo
+  call sum_all_i(ndropped,ndropped_all)
+  if (myrank == 0) then
+    write(IMAIN,*) 'non-elastic neighbor elements dropped: ',ndropped_all
+    call flush_IMAIN()
+  endif
 
   ! rebuild gf_local_elements from updated mask
   nelem_after = count(ispec_tagged)
@@ -138,7 +160,7 @@
     endif
   endif
 
-  deallocate(ispec_tagged)
+  deallocate(ispec_tagged,tagged_snapshot)
 
   ! gather and report per-rank element counts and IDs on rank 0
   call gf_report_tagged_elements('after neighbor expansion')
@@ -149,29 +171,22 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine gf_expand_local(nspec,ispec_tagged,xadj,adjncy)
+  subroutine gf_expand_local(nspec,tagged_snapshot,ispec_tagged,xadj,adjncy)
 
 ! Expands tagged elements by one layer using the local xadj/adjncy CSR adjacency.
-! Uses a snapshot of currently tagged elements to avoid chain expansion within
-! a single layer.
+! Uses a snapshot of the elements tagged at the start of the layer to avoid
+! chain expansion within a single layer.
 
   implicit none
 
   integer, intent(in) :: nspec
+  logical, dimension(nspec), intent(in) :: tagged_snapshot
   logical, dimension(nspec), intent(inout) :: ispec_tagged
   integer, dimension(nspec+1), intent(in) :: xadj
   integer, dimension(*), intent(in) :: adjncy
 
   ! local parameters
   integer :: ispec, iadj, ineighbor
-
-  ! snapshot: which elements are tagged at the START of this layer
-  logical, allocatable :: tagged_snapshot(:)
-  integer :: ier
-
-  allocate(tagged_snapshot(nspec),stat=ier)
-  if (ier /= 0) stop 'Error allocating tagged_snapshot'
-  tagged_snapshot(:) = ispec_tagged(:)
 
   do ispec = 1, nspec
     if (.not. tagged_snapshot(ispec)) cycle
@@ -185,22 +200,21 @@
     enddo
   enddo
 
-  deallocate(tagged_snapshot)
-
   end subroutine gf_expand_local
 
 !
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine gf_expand_cross_mpi(nspec,nglob,ispec_tagged,ibool, &
+  subroutine gf_expand_cross_mpi(nspec,nglob,tagged_snapshot,ispec_tagged,ibool, &
                                  num_interfaces,max_nibool_interfaces, &
                                  my_neighbors,nibool_interfaces, &
                                  ibool_interfaces)
 
 ! Cross-MPI neighbor expansion.
 !
-! For tagged boundary elements, finds which of their GLL nodes are shared
+! For boundary elements tagged at the start of the layer (tagged_snapshot),
+! finds which of their GLL nodes are shared
 ! with neighboring MPI ranks via ibool_interfaces. Sends those shared node
 ! indices to the neighbor rank, which then tags any of its elements that
 ! contain those nodes.
@@ -212,13 +226,14 @@
 ! (rank A waits on B, B waits on C, C waits on A) even when each individual
 ! pair is ordered "lower rank sends first".
 
-  use constants_solver, only: NGLLX,NGLLY,NGLLZ,itag
+  use constants, only: NGLLX,NGLLY,NGLLZ,itag
 
   use specfem_par, only: myrank
 
   implicit none
 
   integer, intent(in) :: nspec, nglob
+  logical, dimension(nspec), intent(in) :: tagged_snapshot
   logical, dimension(nspec), intent(inout) :: ispec_tagged
   integer, dimension(NGLLX,NGLLY,NGLLZ,nspec), intent(in) :: ibool
   integer, intent(in) :: num_interfaces, max_nibool_interfaces
@@ -249,7 +264,7 @@
   node_tagged(:) = .false.
 
   do ispec = 1, nspec
-    if (.not. ispec_tagged(ispec)) cycle
+    if (.not. tagged_snapshot(ispec)) cycle
     do k = 1, NGLLZ
       do j = 1, NGLLY
         do i = 1, NGLLX
