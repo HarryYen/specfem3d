@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -26,7 +26,10 @@
 !=====================================================================
 
 !----
-!---- Green function database: Morton code computation and manifest writing
+!---- Green function database: Morton code computation and directory creation
+!----
+!---- The element id is the Morton code of the element center, normalized to
+!---- [-1,1] per axis with the global mesh bounding box gf_bbox.
 !----
 
 !
@@ -36,17 +39,10 @@
   subroutine gf_compute_morton_codes()
 
 ! Computes center coordinates and Morton codes for all tagged local elements.
-! Must be called while xstore/ystore/zstore_crust_mantle are still allocated.
 
-  use constants, only: CUSTOM_REAL,MIDX,MIDY,MIDZ,IMAIN
+  use constants, only: CUSTOM_REAL,MIDX,MIDY,MIDZ
 
-  use specfem_par, only: myrank
-
-  use specfem_par_crustmantle, only: &
-    ibool => ibool_crust_mantle, &
-    xstore => xstore_crust_mantle, &
-    ystore => ystore_crust_mantle, &
-    zstore => zstore_crust_mantle
+  use specfem_par, only: myrank,ibool,xstore,ystore,zstore
 
   use green_function_par, only: &
     gf_nelem_local, gf_local_elements, &
@@ -55,7 +51,7 @@
   implicit none
 
   ! external functions
-  integer(8), external :: gf_morton_encode
+  integer(8), external :: gf_morton_encode_xyz
 
   ! local parameters
   integer :: i, ispec, iglob_center, ier
@@ -83,8 +79,8 @@
       gf_center_xyz(2, i) = ystore(iglob_center)
       gf_center_xyz(3, i) = zstore(iglob_center)
 
-      ! gf_morton_encode is a standalone function defined below
-      gf_morton_codes(i) = gf_morton_encode( &
+      ! normalizes with the mesh bounding box and encodes (functions defined below)
+      gf_morton_codes(i) = gf_morton_encode_xyz( &
         gf_center_xyz(1, i), gf_center_xyz(2, i), gf_center_xyz(3, i))
 
       write(gf_morton_hex(i), '(Z16.16)') gf_morton_codes(i)
@@ -103,27 +99,33 @@
   subroutine gf_report_morton_codes()
 
 ! Gathers element counts from all ranks and prints Morton code info on rank 0.
+! Gathers all element centers on rank 0 and stops if two stored elements
+! share an id (globe has no such check).
 
   use constants, only: IMAIN,CUSTOM_REAL
-  use constants_solver, only: NPROCTOT_VAL
 
-  use specfem_par, only: myrank
+  use specfem_par, only: myrank,NPROC
 
   use green_function_par, only: &
-    gf_nelem_local, gf_morton_hex, gf_center_xyz
+    gf_nelem_local, gf_morton_hex, gf_center_xyz, gf_bbox
 
   implicit none
 
-  integer :: irank, ier, j, nelem_total
-  integer, allocatable :: counts_all(:)
+  integer :: irank, ier, i, j, nelem_total
+  integer, allocatable :: counts_all(:), offsets(:), isort(:)
   integer :: sendcount_dummy(1)
+  real(kind=CUSTOM_REAL), allocatable :: center_loc(:), center_all(:)
+  integer(8), allocatable :: codes_all(:)
+
+  ! external functions
+  integer(8), external :: gf_morton_encode_xyz
 
   ! gather counts on rank 0
-  allocate(counts_all(0:NPROCTOT_VAL-1), stat=ier)
+  allocate(counts_all(0:NPROC-1), offsets(0:NPROC-1), stat=ier)
   if (ier /= 0) call exit_MPI(myrank, 'Error allocating counts_all in gf_report_morton_codes')
 
   sendcount_dummy(1) = gf_nelem_local
-  call gather_all_i(sendcount_dummy, 1, counts_all, 1, NPROCTOT_VAL)
+  call gather_all_i(sendcount_dummy, 1, counts_all, 1, NPROC)
 
   if (myrank == 0) then
     nelem_total = sum(counts_all)
@@ -136,14 +138,14 @@
     write(IMAIN,*) 'Total tagged elements across all ranks: ', nelem_total
     write(IMAIN,*)
 
-    do irank = 0, NPROCTOT_VAL - 1
+    do irank = 0, NPROC - 1
       write(IMAIN,'(a,i6,a,i6,a)') '  Rank ', irank, ': ', counts_all(irank), ' elements'
     enddo
 
     write(IMAIN,*)
     write(IMAIN,*) 'Rank 0 Morton codes (sample):'
     do j = 1, min(gf_nelem_local, 10)
-      write(IMAIN,'(a,i6,a,a,a,3(f12.6))') '  elem ', j, ': ', &
+      write(IMAIN,'(a,i6,a,a,a,3(es16.7))') '  elem ', j, ': ', &
         gf_morton_hex(j), '  center=', &
         gf_center_xyz(1,j), gf_center_xyz(2,j), gf_center_xyz(3,j)
     enddo
@@ -154,9 +156,119 @@
     call flush_IMAIN()
   endif
 
-  deallocate(counts_all)
+  ! duplicate id check: gathers all centers (x,y,z interleaved) on rank 0
+  if (myrank == 0) then
+    offsets(0) = 0
+    do irank = 1, NPROC - 1
+      offsets(irank) = offsets(irank - 1) + 3 * counts_all(irank - 1)
+    enddo
+    counts_all(:) = 3 * counts_all(:)
+    allocate(center_all(max(1, 3 * nelem_total)), stat=ier)
+  else
+    nelem_total = 0
+    allocate(center_all(1), stat=ier)
+  endif
+  if (ier /= 0) call exit_MPI(myrank, 'Error allocating center_all in gf_report_morton_codes')
+
+  allocate(center_loc(max(1, 3 * gf_nelem_local)), stat=ier)
+  if (ier /= 0) call exit_MPI(myrank, 'Error allocating center_loc in gf_report_morton_codes')
+  center_loc(:) = 0.0_CUSTOM_REAL
+  do i = 1, gf_nelem_local
+    center_loc(3*i-2:3*i) = gf_center_xyz(1:3, i)
+  enddo
+
+  call gatherv_all_cr(center_loc, 3 * gf_nelem_local, center_all, counts_all, offsets, &
+                      max(1, 3 * nelem_total), NPROC)
+
+  if (myrank == 0 .and. nelem_total > 1) then
+    allocate(codes_all(nelem_total), isort(nelem_total), stat=ier)
+    if (ier /= 0) call exit_MPI(myrank, 'Error allocating codes_all in gf_report_morton_codes')
+    do i = 1, nelem_total
+      codes_all(i) = gf_morton_encode_xyz(center_all(3*i-2), center_all(3*i-1), center_all(3*i))
+    enddo
+    call gf_sort_morton_codes(nelem_total, codes_all, isort)
+    do j = 2, nelem_total
+      if (codes_all(isort(j)) == codes_all(isort(j-1))) then
+        i = isort(j-1)
+        write(IMAIN,*) 'Error: two stored elements have the same Morton id ', codes_all(isort(j))
+        write(IMAIN,*) '  center 1: ', center_all(3*i-2:3*i)
+        i = isort(j)
+        write(IMAIN,*) '  center 2: ', center_all(3*i-2:3*i)
+        write(IMAIN,*) '  Morton bin size (m) in x/y/z: ', &
+          (gf_bbox(2) - gf_bbox(1)) / 2.d0**21, (gf_bbox(4) - gf_bbox(3)) / 2.d0**21, &
+          (gf_bbox(6) - gf_bbox(5)) / 2.d0**21
+        write(IMAIN,*) '  elements smaller than a bin cannot be stored in a Green function database'
+        call flush_IMAIN()
+        call exit_MPI(myrank, 'Error: duplicate Morton id of stored elements, see output_solver.txt')
+      endif
+    enddo
+    deallocate(codes_all, isort)
+  endif
+
+  deallocate(counts_all, offsets, center_loc, center_all)
 
   end subroutine gf_report_morton_codes
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_sort_morton_codes(n, codes, isort)
+
+! Heap sort of 64-bit codes: returns the permutation isort such that
+! codes(isort(:)) is ascending. codes is not modified.
+
+  implicit none
+
+  integer, intent(in) :: n
+  integer(8), dimension(n), intent(in) :: codes
+  integer, dimension(n), intent(out) :: isort
+
+  ! local parameters
+  integer :: i, iend, itmp
+
+  do i = 1, n
+    isort(i) = i
+  enddo
+  if (n < 2) return
+
+  ! build max-heap
+  do i = n / 2, 1, -1
+    call gf_sift_down(i, n)
+  enddo
+  ! extract
+  do iend = n, 2, -1
+    itmp = isort(1)
+    isort(1) = isort(iend)
+    isort(iend) = itmp
+    call gf_sift_down(1, iend - 1)
+  enddo
+
+  contains
+
+    subroutine gf_sift_down(istart, iend_heap)
+
+    integer, intent(in) :: istart, iend_heap
+    integer :: iroot, ichild, iswap
+
+    iroot = istart
+    do while (2 * iroot <= iend_heap)
+      ichild = 2 * iroot
+      iswap = iroot
+      if (codes(isort(iswap)) < codes(isort(ichild))) iswap = ichild
+      if (ichild + 1 <= iend_heap) then
+        if (codes(isort(iswap)) < codes(isort(ichild + 1))) iswap = ichild + 1
+      endif
+      if (iswap == iroot) return
+      itmp = isort(iroot)
+      isort(iroot) = isort(iswap)
+      isort(iswap) = itmp
+      iroot = iswap
+    enddo
+
+    end subroutine gf_sift_down
+
+  end subroutine gf_sort_morton_codes
 
 !
 !-------------------------------------------------------------------------------------------------
@@ -185,9 +297,8 @@
 
   ! rank 0 creates base directories
   if (myrank == 0) then
-    ! note: uses the system_command() wrapper, system() is a non-standard GNU extension
     command = 'mkdir -p ' // trim(GF_DATABASE_PATH) // '/elements'
-    call system_command(command)
+    call execute_command_line(trim(command))
 
     write(IMAIN,*) 'Green function database: creating directories'
     write(IMAIN,*) '  base path: ', trim(GF_DATABASE_PATH)
@@ -201,7 +312,7 @@
   do i = 1, gf_nelem_local
     dirpath = trim(GF_DATABASE_PATH) // '/elements/' // gf_morton_hex(i)
     command = 'mkdir -p ' // trim(dirpath)
-    call system_command(command)
+    call execute_command_line(trim(command))
   enddo
 
   call synchronize_all()
@@ -218,135 +329,49 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine gf_write_manifest()
+  function gf_morton_encode_xyz(x, y, z) result(morton)
 
-! Writes manifest files:
-!   {GF_DATABASE_PATH}/elements/centroids.bin — binary (morton_code + cx,cy,cz as float64)
-!   {GF_DATABASE_PATH}/elements/manifest.csv  — human-readable
-!
-! Only rank 0 writes. Center coordinates (CUSTOM_REAL) are gathered from all
-! ranks via send_cr/recv_cr. Rank 0 recomputes Morton codes from the gathered
-! float values to avoid needing int(8) MPI transfers.
+! Morton code of a point in mesh coordinates (m): maps each coordinate to
+! [-1,1] with the global bounding box gf_bbox, c' = 2 (c - min) / (max - min) - 1,
+! and calls gf_morton_encode. One bin is (max - min) / 2**21 per axis.
 
-  use constants, only: IMAIN,MAX_STRING_LEN,CUSTOM_REAL
-  use constants_solver, only: NPROCTOT_VAL
+  use constants, only: CUSTOM_REAL
 
-  use shared_parameters, only: GF_DATABASE_PATH
-
-  use specfem_par, only: myrank
-
-  use green_function_par, only: &
-    gf_nelem_local, gf_center_xyz
+  use green_function_par, only: gf_bbox
 
   implicit none
+
+  real(kind=CUSTOM_REAL), intent(in) :: x, y, z
+  integer(8) :: morton
+
+  ! local parameters
+  real(kind=CUSTOM_REAL) :: cx, cy, cz
 
   ! external functions
   integer(8), external :: gf_morton_encode
 
-  integer :: irank, i, j, ier, nelem_total
-  integer, allocatable :: counts_all(:), offsets(:)
-  integer :: sendcount_dummy(1)
+  cx = real(gf_normalize(dble(x), gf_bbox(1), gf_bbox(2)), kind=CUSTOM_REAL)
+  cy = real(gf_normalize(dble(y), gf_bbox(3), gf_bbox(4)), kind=CUSTOM_REAL)
+  cz = real(gf_normalize(dble(z), gf_bbox(5), gf_bbox(6)), kind=CUSTOM_REAL)
 
-  ! gathered data on rank 0
-  real(kind=CUSTOM_REAL), allocatable :: center_all(:,:)
-  integer(8) :: morton_val
-  character(len=16) :: hex_str
+  morton = gf_morton_encode(cx, cy, cz)
 
-  ! file I/O
-  character(len=MAX_STRING_LEN) :: filepath_bin, filepath_csv
-  integer, parameter :: IUNIT_BIN = 71
-  integer, parameter :: IUNIT_CSV = 72
+  contains
 
-  ! gather counts
-  allocate(counts_all(0:NPROCTOT_VAL-1), stat=ier)
-  if (ier /= 0) call exit_MPI(myrank, 'Error allocating counts_all in gf_write_manifest')
-  sendcount_dummy(1) = gf_nelem_local
-  call gather_all_i(sendcount_dummy, 1, counts_all, 1, NPROCTOT_VAL)
+    double precision function gf_normalize(c, cmin, cmax)
 
-  if (myrank == 0) then
-    ! build offsets
-    allocate(offsets(0:NPROCTOT_VAL-1), stat=ier)
-    if (ier /= 0) call exit_MPI(myrank, 'Error allocating offsets in gf_write_manifest')
-    offsets(0) = 0
-    do irank = 1, NPROCTOT_VAL - 1
-      offsets(irank) = offsets(irank - 1) + counts_all(irank - 1)
-    enddo
-    nelem_total = offsets(NPROCTOT_VAL - 1) + counts_all(NPROCTOT_VAL - 1)
-  else
-    nelem_total = 0
-  endif
+    double precision, intent(in) :: c, cmin, cmax
 
-  ! gather center coordinates on rank 0
-  if (myrank == 0) then
-    allocate(center_all(3, nelem_total), stat=ier)
-    if (ier /= 0) call exit_MPI(myrank, 'Error allocating center_all')
-
-    ! copy rank 0 data
-    do i = 1, counts_all(0)
-      center_all(1:3, i) = gf_center_xyz(1:3, i)
-    enddo
-
-    ! receive from other ranks
-    do irank = 1, NPROCTOT_VAL - 1
-      if (counts_all(irank) > 0) then
-        j = offsets(irank) + 1
-        call recv_cr(center_all(1, j), 3 * counts_all(irank), irank, 100)
-      endif
-    enddo
-  else
-    ! non-zero ranks send their data
-    if (gf_nelem_local > 0) then
-      call send_cr(gf_center_xyz, 3 * gf_nelem_local, 0, 100)
+    if (cmax > cmin) then
+      gf_normalize = 2.d0 * (c - cmin) / (cmax - cmin) - 1.d0
+    else
+      ! degenerate axis
+      gf_normalize = 0.d0
     endif
-  endif
 
-  ! rank 0 writes manifest files
-  if (myrank == 0) then
+    end function gf_normalize
 
-    filepath_bin = trim(GF_DATABASE_PATH) // '/elements/centroids.bin'
-    filepath_csv = trim(GF_DATABASE_PATH) // '/elements/manifest.csv'
-
-    ! write binary manifest
-    open(unit=IUNIT_BIN, file=trim(filepath_bin), form='unformatted', &
-         access='stream', status='replace', iostat=ier)
-    if (ier /= 0) call exit_MPI(myrank, 'Error opening centroids.bin')
-
-    ! write CSV manifest
-    open(unit=IUNIT_CSV, file=trim(filepath_csv), form='formatted', &
-         status='replace', iostat=ier)
-    if (ier /= 0) call exit_MPI(myrank, 'Error opening manifest.csv')
-    write(IUNIT_CSV, '(a)') 'morton_hex,cx,cy,cz'
-
-    do i = 1, nelem_total
-      ! recompute Morton code from gathered float coordinates
-      morton_val = gf_morton_encode(center_all(1,i), center_all(2,i), center_all(3,i))
-      write(hex_str, '(Z16.16)') morton_val
-
-      ! binary: int64 morton + 3x float64 centroid = 32 bytes per record
-      write(IUNIT_BIN) morton_val, dble(center_all(1,i)), &
-                        dble(center_all(2,i)), dble(center_all(3,i))
-
-      ! CSV
-      write(IUNIT_CSV, '(a,a,ES22.14,a,ES22.14,a,ES22.14)') &
-        hex_str, ',', dble(center_all(1,i)), ',', dble(center_all(2,i)), &
-        ',', dble(center_all(3,i))
-    enddo
-
-    close(IUNIT_BIN)
-    close(IUNIT_CSV)
-
-    write(IMAIN,*) 'Green function database: manifest files written'
-    write(IMAIN,*) '  centroids.bin: ', nelem_total, ' records (32 bytes each)'
-    write(IMAIN,*) '  manifest.csv:  ', nelem_total, ' entries'
-    write(IMAIN,*)
-    call flush_IMAIN()
-
-    deallocate(center_all, offsets)
-  endif
-
-  deallocate(counts_all)
-
-  end subroutine gf_write_manifest
+  end function gf_morton_encode_xyz
 
 !
 !-------------------------------------------------------------------------------------------------
@@ -354,8 +379,7 @@
 
   function gf_morton_encode(cx, cy, cz) result(morton)
 
-! Standalone Morton encoder (not inside a contains block) so it can be
-! called from gf_write_manifest.
+! Standalone Morton encoder (not inside a contains block); inputs in [-1,1].
 
   use constants, only: CUSTOM_REAL
 
@@ -394,7 +418,7 @@
   function gf_spread_bits(v) result(spread)
 
 ! Spread 21 low bits of v into every-third-bit positions.
-! Standalone version callable from gf_morton_encode and gf_compute_morton_codes.
+! Standalone version callable from gf_morton_encode.
 
   implicit none
   integer(8), intent(in) :: v
