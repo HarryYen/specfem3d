@@ -437,7 +437,8 @@
   real(kind=CUSTOM_REAL), dimension(:), allocatable :: xloc,yloc,xall,yall,xb,yb
   real(kind=CUSTOM_REAL) :: loc_ele,loc_distmin
   double precision, dimension(:), allocatable :: elev_b,dist_b,elev_loc,elev_all
-  double precision, dimension(:,:), allocatable :: elev_b_all,dist_b_all
+  ! gathered per-slice candidates; slice iproc of a batch of nb points is at iproc*nb + 1 .. iproc*nb + nb
+  double precision, dimension(:), allocatable :: elev_b_all,dist_b_all
   double precision :: distmin,tstart
   double precision, external :: wtime
 
@@ -525,9 +526,9 @@
   allocate(xb(GF_ELEV_BATCH),yb(GF_ELEV_BATCH),elev_b(GF_ELEV_BATCH),dist_b(GF_ELEV_BATCH),stat=ier)
   if (ier /= 0) call exit_MPI(myrank,'Error allocating GF elevation batch arrays')
   if (myrank == 0) then
-    allocate(elev_b_all(GF_ELEV_BATCH,0:NPROC-1),dist_b_all(GF_ELEV_BATCH,0:NPROC-1),stat=ier)
+    allocate(elev_b_all(GF_ELEV_BATCH*NPROC),dist_b_all(GF_ELEV_BATCH*NPROC),stat=ier)
   else
-    allocate(elev_b_all(1,1),dist_b_all(1,1),stat=ier)
+    allocate(elev_b_all(1),dist_b_all(1),stat=ier)
   endif
   if (ier /= 0) call exit_MPI(myrank,'Error allocating GF elevation batch gather arrays')
 
@@ -560,9 +561,9 @@
       do ipoin = 1,nb
         distmin = HUGEVAL
         do iproc = 0,NPROC-1
-          if (dist_b_all(ipoin,iproc) < distmin) then
-            distmin = dist_b_all(ipoin,iproc)
-            elev_all(ib+ipoin-1) = elev_b_all(ipoin,iproc)
+          if (dist_b_all(iproc*nb + ipoin) < distmin) then
+            distmin = dist_b_all(iproc*nb + ipoin)
+            elev_all(ib+ipoin-1) = elev_b_all(iproc*nb + ipoin)
           endif
         enddo
       enddo
