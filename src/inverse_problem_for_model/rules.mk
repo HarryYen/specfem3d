@@ -158,6 +158,14 @@ inverse_problem_for_model_OBJECTS += \
 	$O/get_elevation.spec.o \
 	$O/get_force.spec.o \
 	$O/gravity_perturbation.spec.o \
+	$O/green_function_par.spec_module.o \
+	$O/green_function_detect.spec.o \
+	$O/green_function_stf.spec.o \
+	$O/green_function_locate.spec.o \
+	$O/green_function_expand.spec.o \
+	$O/green_function_morton.spec.o \
+	$O/green_function_io.spec_hdf5.o \
+	$O/green_function_metadata.spec_hdf5.o \
 	$O/hdf5_io_server.spec_hdf5.o \
 	$O/initialize_simulation.spec.o \
 	$O/iterate_time.spec.o \
@@ -180,6 +188,7 @@ inverse_problem_for_model_OBJECTS += \
 	$O/prepare_attenuation.spec.o \
 	$O/prepare_gpu.spec.o \
 	$O/prepare_gravity.spec.o \
+	$O/prepare_green_function_storage.spec.o \
 	$O/prepare_mass_matrices.spec.o \
 	$O/prepare_noise.spec.o \
 	$O/prepare_oceans.spec.o \

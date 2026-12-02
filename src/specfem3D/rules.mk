@@ -92,6 +92,14 @@ specfem3D_OBJECTS = \
 	$O/get_elevation.spec.o \
 	$O/get_force.spec.o \
 	$O/gravity_perturbation.spec.o \
+	$O/green_function_par.spec_module.o \
+	$O/green_function_detect.spec.o \
+	$O/green_function_stf.spec.o \
+	$O/green_function_locate.spec.o \
+	$O/green_function_expand.spec.o \
+	$O/green_function_morton.spec.o \
+	$O/green_function_io.spec_hdf5.o \
+	$O/green_function_metadata.spec_hdf5.o \
 	$O/hdf5_io_server.spec_hdf5.o \
 	$O/initialize_simulation.spec.o \
 	$O/iterate_time.spec.o \
@@ -115,6 +123,7 @@ specfem3D_OBJECTS = \
 	$O/prepare_attenuation.spec.o \
 	$O/prepare_gpu.spec.o \
 	$O/prepare_gravity.spec.o \
+	$O/prepare_green_function_storage.spec.o \
 	$O/prepare_mass_matrices.spec.o \
 	$O/prepare_noise.spec.o \
 	$O/prepare_oceans.spec.o \
@@ -196,6 +205,7 @@ specfem3D_MODULES = \
 	$(FC_MODDIR)/image_pnm_par.$(FC_MODEXT) \
 	$(FC_MODDIR)/manager_adios.$(FC_MODEXT) \
 	$(FC_MODDIR)/mod_element.$(FC_MODEXT) \
+	$(FC_MODDIR)/green_function_par.$(FC_MODEXT) \
 	$(FC_MODDIR)/pml_par.$(FC_MODEXT) \
 	$(FC_MODDIR)/specfem_par.$(FC_MODEXT) \
 	$(FC_MODDIR)/specfem_par_acoustic.$(FC_MODEXT) \
@@ -343,6 +353,17 @@ endif
 
 # Version file
 $O/initialize_simulation.spec.o: ${SETUP}/version.fh
+
+## Green function database
+$O/green_function_detect.spec.o: $O/green_function_par.spec_module.o
+$O/green_function_stf.spec.o: $O/green_function_par.spec_module.o
+$O/green_function_locate.spec.o: $O/green_function_par.spec_module.o
+$O/green_function_expand.spec.o: $O/green_function_par.spec_module.o
+$O/green_function_morton.spec.o: $O/green_function_par.spec_module.o
+$O/green_function_io.spec_hdf5.o: $O/green_function_par.spec_module.o
+$O/green_function_metadata.spec_hdf5.o: $O/green_function_par.spec_module.o
+$O/compute_add_sources_viscoelastic.spec.o: $O/green_function_par.spec_module.o
+$O/setup_sources_receivers.spec.o: $O/green_function_par.spec_module.o
 
 ## fault
 $O/fault_solver_dynamic.spec.o: $O/fault_solver_common.spec.o

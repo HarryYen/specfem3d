@@ -79,7 +79,7 @@
   if (myrank == 0) then
     write(IMAIN,*)
     write(IMAIN,*) 'Green function database:'
-    write(IMAIN,*) '  minimum period resolved by mesh: ', sngl(min_resolved_period), ' s'
+    write(IMAIN,*) '  minimum period resolved by mesh: ', min_resolved_period, ' s'
     if (GF_MIN_PERIOD > 0.d0) then
       write(IMAIN,*) '  database period (GF_MIN_PERIOD): ', sngl(gf_period), ' s'
       if (GF_MIN_PERIOD < dble(min_resolved_period)) then

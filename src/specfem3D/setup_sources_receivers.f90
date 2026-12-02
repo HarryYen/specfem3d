@@ -41,8 +41,14 @@
   ! sets number of timestep parameters
   call setup_timesteps()
 
+  ! Green function database: database period (needed for t0 in setup_sources)
+  if (GF_DATABASE_ENABLED) call gf_setup_period()
+
   ! locates sources and determines simulation start time t0
   call setup_sources()
+
+  ! Green function database: force component and station identity
+  if (GF_DATABASE_ENABLED) call gf_detect_force_component()
 
   ! reads in stations file and locates receivers
   call setup_receivers()
@@ -70,6 +76,13 @@
 
   ! setup for coupling boundary points
   call setup_coupling_boundary_points()
+
+  ! Green function database: locates stored elements (before mesh adjacency is freed)
+  if (GF_DATABASE_ENABLED) then
+    call gf_read_locations()
+    call gf_locate_elements()
+    call gf_expand_neighbors()
+  endif
 
   ! frees memory
   if (.not. INVERSE_FWI_FULL_PROBLEM) then
@@ -415,6 +428,7 @@
   use specfem_par
   use specfem_par_acoustic, only: ispec_is_acoustic
   use specfem_par_movie
+  use green_function_par, only: gf_period
 
   implicit none
 
@@ -533,6 +547,11 @@
 
   ! start time defined as positive value, will be subtracted
   t0 = -t0
+
+  ! Green function database: time buffer before the database source time function
+  ! (the Gaussian of half duration gf_period / 10 decays at ~3 half durations; the
+  !  Butterworth filter broadens it slightly, ~5 half durations = gf_period / 2)
+  if (GF_DATABASE_ENABLED) t0 = max(t0, gf_period / 2.d0)
 
   ! uses an earlier start time if source is acoustic with a Gaussian source time function
   t0_acoustic = 0.0d0

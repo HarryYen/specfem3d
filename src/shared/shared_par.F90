@@ -238,6 +238,15 @@ end module constants
   logical :: IO_storage_task = .false.
   logical :: IO_compute_task = .true.
 
+  ! Green function database (optional Par_file entries)
+  logical :: GF_DATABASE_ENABLED = .false.
+  character(len=MAX_STRING_LEN) :: GF_DATABASE_PATH = 'OUTPUT_FILES/gf_database/'
+  double precision :: GF_MIN_PERIOD = 0.d0  ! 0 = use the minimum period resolved by the mesh
+  integer :: GF_SUBSAMPLE_STEP = 0          ! 0 = auto-compute from the database period and DT
+  integer :: GF_BUFFER_SIZE = 100
+  integer :: GF_NEIGHBOR_SHELLS = 1
+  logical :: GF_OVERWRITE = .false.
+
   ! external code coupling (DSM, AxiSEM)
   logical :: COUPLE_WITH_INJECTION_TECHNIQUE = .false.
   integer :: INJECTION_TECHNIQUE_TYPE = 0

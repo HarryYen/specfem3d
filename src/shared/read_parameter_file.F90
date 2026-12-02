@@ -842,6 +842,17 @@
       call read_value_integer(HDF5_IO_NODES, 'HDF5_IO_NODES', ier); ier = 0
     endif
 
+    ! Green function database (all optional)
+    call read_value_logical(GF_DATABASE_ENABLED, 'GF_DATABASE_ENABLED', ier); ier = 0
+    if (GF_DATABASE_ENABLED) then
+      call read_value_string(GF_DATABASE_PATH, 'GF_DATABASE_PATH', ier); ier = 0
+      call read_value_double_precision(GF_MIN_PERIOD, 'GF_MIN_PERIOD', ier); ier = 0
+      call read_value_integer(GF_SUBSAMPLE_STEP, 'GF_SUBSAMPLE_STEP', ier); ier = 0
+      call read_value_integer(GF_BUFFER_SIZE, 'GF_BUFFER_SIZE', ier); ier = 0
+      call read_value_integer(GF_NEIGHBOR_SHELLS, 'GF_NEIGHBOR_SHELLS', ier); ier = 0
+      call read_value_logical(GF_OVERWRITE, 'GF_OVERWRITE', ier); ier = 0
+    endif
+
     ! closes parameter file
     call close_parameter_file()
 
@@ -1024,6 +1035,29 @@
     stop 'an error occurred while reading the parameter file: HDF5 is enabled but code not built with HDF5'
   endif
 #endif
+#if !defined(USE_HDF5)
+  if (GF_DATABASE_ENABLED) &
+    stop 'GF_DATABASE_ENABLED requires HDF5 support, but the code was not compiled with HDF5 (see --with-hdf5)'
+#endif
+  ! Green function database
+  if (GF_DATABASE_ENABLED) then
+    if (GF_MIN_PERIOD < 0.d0) stop 'Error reading Par_file: GF_MIN_PERIOD must be >= 0 (0 = automatic)'
+    if (GF_SUBSAMPLE_STEP < 0) stop 'Error reading Par_file: GF_SUBSAMPLE_STEP must be >= 0 (0 = automatic)'
+    if (GF_BUFFER_SIZE < 1) stop 'Error reading Par_file: GF_BUFFER_SIZE must be >= 1'
+    if (GF_NEIGHBOR_SHELLS < 0) stop 'Error reading Par_file: GF_NEIGHBOR_SHELLS must be >= 0'
+    if (SIMULATION_TYPE /= 1) stop 'GF_DATABASE_ENABLED requires SIMULATION_TYPE = 1'
+    if (.not. USE_FORCE_POINT_SOURCE) stop 'GF_DATABASE_ENABLED requires USE_FORCE_POINT_SOURCE = .true.'
+    if (USE_CMT_AND_FORCE_SOURCE) stop 'GF_DATABASE_ENABLED does not support USE_CMT_AND_FORCE_SOURCE'
+    if (USE_EXTERNAL_SOURCE_FILE) stop 'GF_DATABASE_ENABLED does not support USE_EXTERNAL_SOURCE_FILE'
+    if (USE_RICKER_TIME_FUNCTION) stop 'GF_DATABASE_ENABLED does not support USE_RICKER_TIME_FUNCTION'
+    if (LTS_MODE) stop 'GF_DATABASE_ENABLED does not support LTS_MODE'
+    if (USE_LDDRK) stop 'GF_DATABASE_ENABLED does not support USE_LDDRK'
+    if (UNDO_ATTENUATION_AND_OR_PML) stop 'GF_DATABASE_ENABLED requires UNDO_ATTENUATION_AND_OR_PML = .false.'
+    if (NUMBER_OF_SIMULTANEOUS_RUNS > 1) stop 'GF_DATABASE_ENABLED does not support NUMBER_OF_SIMULTANEOUS_RUNS > 1'
+    if (COUPLE_WITH_INJECTION_TECHNIQUE) stop 'GF_DATABASE_ENABLED does not support COUPLE_WITH_INJECTION_TECHNIQUE'
+    if (HDF5_IO_NODES > 0) stop 'GF_DATABASE_ENABLED does not support HDF5_IO_NODES > 0'
+  endif
+
   ! mutually exclusive ADIOS and HDF5
   if (HDF5_ENABLED .and. ADIOS_ENABLED) &
     stop 'ADIOS_ENABLED and HDF5_ENABLED together are not supported, please use only one of them'
@@ -1636,6 +1670,15 @@
   call bcast_all_singlel(HDF5_ENABLED)
   call bcast_all_singlel(HDF5_FOR_MOVIES)
   call bcast_all_singlei(HDF5_IO_NODES)
+
+  ! Green function database
+  call bcast_all_singlel(GF_DATABASE_ENABLED)
+  call bcast_all_string(GF_DATABASE_PATH)
+  call bcast_all_singledp(GF_MIN_PERIOD)
+  call bcast_all_singlei(GF_SUBSAMPLE_STEP)
+  call bcast_all_singlei(GF_BUFFER_SIZE)
+  call bcast_all_singlei(GF_NEIGHBOR_SHELLS)
+  call bcast_all_singlel(GF_OVERWRITE)
 
   ! broadcast all parameters computed from others
   call bcast_all_singlei(IMODEL)

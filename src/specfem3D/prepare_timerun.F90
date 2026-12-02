@@ -110,6 +110,12 @@
   ! prepares oceans
   call prepare_oceans()
 
+  ! Green function database: filtered STF (before prepare_GPU) and database files
+  if (GF_DATABASE_ENABLED) then
+    call gf_compute_stf()
+    call prepare_green_function_storage()
+  endif
+
   ! prepares GPU arrays
   if (GPU_MODE) call prepare_GPU()
 

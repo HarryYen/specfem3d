@@ -854,6 +854,10 @@
   ! for external STFs
   use specfem_par, only: USE_EXTERNAL_SOURCE_FILE
 
+  ! Green function database
+  use shared_parameters, only: GF_DATABASE_ENABLED
+  use green_function_par, only: gf_stf
+
   implicit none
 
   double precision,intent(in) :: time_source_dble
@@ -867,6 +871,13 @@
     comp_source_time_function_gauss,comp_source_time_function_gauss_2, &
     comp_source_time_function_brune,comp_source_time_function_smooth_brune, &
     comp_source_time_function_mono,comp_source_time_function_ext
+
+  ! Green function database: precomputed filtered Gaussian, indexed by the forward time step
+  ! (as for external STFs, so that the CPU and GPU source paths both use it)
+  if (GF_DATABASE_ENABLED) then
+    get_stf_viscoelastic = dble(gf_stf(it_tmp_ext))
+    return
+  endif
 
   ! external source time function
   if (USE_EXTERNAL_SOURCE_FILE) then

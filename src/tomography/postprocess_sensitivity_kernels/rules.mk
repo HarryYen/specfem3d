@@ -186,6 +186,7 @@ xsmooth_sem_pde_SHARED_OBJECTS = \
 	$O/specfem3D_par.spec_module.o \
 	$O/asdf_data.spec_module.o \
 	$O/pml_par.spec_module.o \
+	$O/green_function_par.spec_module.o \
 	$O/calendar.spec.o \
 	$O/comp_source_time_function.spec.o \
 	$O/compute_add_sources_viscoelastic.spec.o \

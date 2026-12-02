@@ -64,6 +64,9 @@
   ! write gravity perturbations
   if (GRAVITY_SIMULATION) call gravity_output()
 
+  ! Green function database: flush remaining buffer and set completion flags
+  if (GF_DATABASE_ENABLED) call gf_finalize_hdf5()
+
   ! save last frame
   if (SAVE_FORWARD) call save_forward_arrays()
 

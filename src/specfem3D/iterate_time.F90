@@ -305,6 +305,9 @@
     ! write the seismograms with time shift (GPU_MODE transfer included)
     call write_seismograms()
 
+    ! Green function database: buffer displacement at subsampled time steps
+    if (GF_DATABASE_ENABLED) call gf_write_timestep(it)
+
     ! adjoint simulations: kernels
     if (SIMULATION_TYPE == 3) then
       call compute_kernels()

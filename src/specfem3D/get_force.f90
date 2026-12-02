@@ -97,7 +97,10 @@
     ! read header with event information
     ! format: FORCE  id
     ! as example: FORCE 001
-    read(string,"(a6,i4)") dummy,dummyval  ! not used any further
+    ! (the id is not used any further; a non-integer id such as NET.STA for
+    !  Green function databases is accepted)
+    read(string,"(a6,i4)",iostat=ier) dummy,dummyval
+    ier = 0
 
     ! read time shift
     read(IIN,"(a)") string

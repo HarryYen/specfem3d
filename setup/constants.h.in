@@ -966,3 +966,15 @@
 !!
 !!-----------
   logical, parameter  ::    DIPOLE_SOURCE_IN_FLUID = .false.
+
+
+!!-----------------------------------------------------------
+!!
+!! Green function database
+!!
+!!-----------------------------------------------------------
+
+! number of force components (N, E, Z)
+  integer, parameter :: GF_NCOMP_FORCE = 3
+! number of displacement dimensions (x, y, z)
+  integer, parameter :: GF_NCOMP_DISP  = 3
