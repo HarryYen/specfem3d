@@ -36,8 +36,9 @@
 
   if (.not. GF_DATABASE_ENABLED) return
 
-  ! note: the Butterworth-filtered STF (gf_stf) is precomputed earlier in
-  !       prepare_timerun(), before prepare_GPU() builds the local source arrays.
+  ! note: the Butterworth-filtered STF (gf_stf) is precomputed earlier, in
+  !       setup_sources_receivers() right after setup_stf_constants(), so that it
+  !       exists before print_stf_file() and prepare_GPU() use the source time function.
 
   ! write shared mesh info file (rank 0), or check this run against an existing one;
   ! done first so that a mismatching run stops before it writes anything into the database
