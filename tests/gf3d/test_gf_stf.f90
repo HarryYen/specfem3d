@@ -1267,3 +1267,24 @@
   end function fmti
 
   end program test_gf_stf
+
+!
+!=====================================================================
+!
+
+! The Cartesian solver has no comp_source_spectrum() (specfem3d_globe has it
+! in src/specfem3D/comp_source_spectrum.f90, for print_stf_file). This is the
+! same closed form, the Fourier transform of the solver's Heaviside-derivative
+! Gaussian of half duration hdur, kept here as the test's oracle.
+
+  double precision function comp_source_spectrum(om,hdur)
+
+  use constants, only: SOURCE_DECAY_MIMIC_TRIANGLE
+
+  implicit none
+
+  double precision, intent(in) :: om,hdur
+
+  comp_source_spectrum = dexp(-0.25d0*(om*hdur/SOURCE_DECAY_MIMIC_TRIANGLE)**2)
+
+  end function comp_source_spectrum

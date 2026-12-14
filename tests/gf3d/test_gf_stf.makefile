@@ -25,8 +25,7 @@ OBJECTS = \
 # `exp`). Production gf_stf uses the F2008 erf intrinsic and never links
 # these.
 ORACLES = \
-	$O/netlib_specfun_erf.solver.o \
-	$O/comp_source_spectrum.solver.o \
+	$O/netlib_specfun_erf.shared.o \
 	$(EMPTY_MACRO)
 
 # Serial link: ${FCCOMPILE_CHECK}, no $(MPILIBS), no $(LDFLAGS).
