@@ -33,24 +33,28 @@
 !---- The reciprocal runs that filled the database used a Gaussian source
 !---- time function of width hdur_db,
 !----
-!----   g_h(t) = exp(-(t/h)^2) / (h sqrt(pi))              (comp_source_time_function.f90:202)
+!----   g_h(t) = exp(-(t/h)^2) / (h sqrt(pi))              (comp_source_time_function.f90:99-123)
 !----
-!---- lowpassed by a zero-phase Butterworth (green_function_stf.F90:82), so
+!---- lowpassed by a zero-phase Butterworth (green_function_stf.F90:156), so
 !---- what the database holds is  G * butter(g_hdur_db)  for the Green
 !---- function G. hdur_db is *already* a Gaussian width: the writer sets it
-!---- to T_min/10 and uses it undivided.
+!---- to gf_period/10 and uses it undivided.
 !----
 !---- A forward run with a CMTSOLUTION uses specfem's quasi-Heaviside
 !----
 !----   H_h(t) = 0.5 (1 + erf(t/h)),   h = hdur/SOURCE_DECAY_MIMIC_TRIANGLE
-!----                                                     (comp_source_time_function.f90:80,
-!----                                                      setup_sources_receivers.f90:777)
+!----                                                     (comp_source_time_function.f90:28-39,
+!----                                                      setup_sources_receivers.f90:480)
 !----
 !---- and a forward run with a FORCESOLUTION of force_stf = 0 uses g_h with
-!---- the same h. So 1.628 divides the *source file's* field, once, and never
+!---- the same h (compute_add_sources_viscoelastic.F90:897-899), force_stf =
+!---- 2 uses H_h (:904-906). Those, and the Meschede Gaussian of force_stf =
+!---- 4, are the force types supported here: the others (Ricker,
+!---- monochromatic, Brune, smoothed Brune) are not convolutions of a
+!---- Gaussian and are refused. So 1.628 divides the *source file's* field, once, and never
 !---- touches the database's width. That is the whole of the convention
 !---- question; the two older convolvers in the tree
-!---- (src/auxiliaries/convolve_source_timefunction.f90:66 and
+!---- (src/auxiliaries/convolve_source_timefunction.f90:67 and
 !---- utils/scripts/lib/convolve_stf.c:210) disagree with each other about
 !---- it, and the solver is the authority.
 !----
@@ -117,7 +121,7 @@
 !---- ----------------------------
 !---- The trace is extended by zeros on the left, which is physical -- the
 !---- reciprocal source has not switched on before the record starts, by the
-!---- writer's choice of t0 = T_min/2 -- and by zeros on the right, which is
+!---- solver's choice of t0 >= gf_period/2 -- and by zeros on the right, which is
 !---- not: the last K samples use data the record does not have, and are
 !---- reported as such. gf_stf_onset measures how well the left assumption
 !---- holds.
@@ -221,7 +225,7 @@
   double precision function gf_hdur_Gaussian(hdur)
 
 ! the Gaussian width specfem uses for a source file's half duration:
-! hdur_Gaussian = hdur/SOURCE_DECAY_MIMIC_TRIANGLE (setup_sources_receivers.f90:777)
+! hdur_Gaussian = hdur/SOURCE_DECAY_MIMIC_TRIANGLE (setup_sources_receivers.f90:480)
 
   implicit none
 
@@ -239,12 +243,14 @@
 
 ! the start time specfem's own forward run would use for this source
 !
-! setup_sources_receivers.f90:784-809: 1.5*hdur for a CMT and for the
-! Gaussian and Heaviside force types, 1.2/f0 for a Ricker (force_stf 1,
-! where hdur holds the dominant frequency), 0 for a monochromatic force
-! (force_stf 3). tshift_src is zero for a single source, so this is the
-! forward run's t0 exactly: b = -90 in the SAC header of the shipped
-! CMTSOLUTION, -67.5 for the FORCESOLUTION.
+! setup_sources_receivers.f90:494-554: 2.0*hdur for a CMT (not globe's
+! 1.5), 1.5*hdur for the force types 0, 2, 4, 5 and 6, 1.2/f0 for a Ricker
+! (force_stf 1, where hdur holds the dominant frequency), 0 for a
+! monochromatic force (force_stf 3). tshift_src is zero for a single
+! source, so this is the forward run's t0 exactly. The solver's later
+! acoustic adjustment (:560-580) does not apply: the database stores
+! elastic elements only. The database's own floor gf_period/2 (:557)
+! belongs to the reciprocal runs, not to a forward run.
 !
 ! `t0` is seconds before the origin and is therefore non-negative. It is
 ! arithmetic on the source alone -- no database -- which is why it lives
@@ -261,7 +267,7 @@
 
   select case (src%source_type)
   case (GF_SRC_CMT)
-    t0 = 1.5d0*src%hdur
+    t0 = 2.0d0*src%hdur
   case (GF_SRC_FORCE)
     select case (src%force_stf)
     case (1)
@@ -358,13 +364,13 @@
   select case (source_type)
 
   case (GF_SRC_CMT)
-    ! comp_source_time_function_heavi at hdur_Gaussian (compute_add_sources.f90:556)
+    ! comp_source_time_function at hdur_Gaussian (compute_add_sources_viscoelastic.F90:940)
     stf%kind_stf = GF_STF_HEAVI
     stf%hdur_target = gf_hdur_Gaussian(hdur_src)
     stf%note = 'CMT: quasi-Heaviside 0.5(1+erf(t/h)) at h = hdur/1.628'
 
   case (GF_SRC_FORCE)
-    ! the force_stf branches of compute_add_sources.f90:528-547
+    ! the force_stf branches of compute_add_sources_viscoelastic.F90:897-927
     select case (force_stf)
     case (0)
       stf%kind_stf = GF_STF_GAUSS
@@ -380,17 +386,13 @@
       stf%kind_stf = GF_STF_GAUSS
       stf%hdur_target = hdur_src / PI
       stf%note = 'force_stf 4: Meschede Gaussian, a unit Gaussian at h = hdur/pi'
-    case (1)
-      stf%kind_stf = GF_STF_NONE
-      stf%note = 'force_stf 1 (Ricker) is not in the Gaussian family: no conversion, ' // &
-                 'the trace is the response to the database Gaussian'
-    case (3)
-      stf%kind_stf = GF_STF_NONE
-      stf%note = 'force_stf 3 (monochromatic) is not in the Gaussian family: no conversion, ' // &
-                 'the trace is the response to the database Gaussian'
     case default
+      ! 1 Ricker, 3 monochromatic, 5 Brune, 6 smoothed Brune: not a
+      ! Gaussian convolved with anything, so the database cannot give them;
+      ! returning the database Gaussian's response instead would look valid
       write(tmp,'(i0)') force_stf
-      call gf_set_error(ierr,GF_ERR_ARG,'gf_stf_plan: unsupported force_stf = '//trim(tmp))
+      call gf_set_error(ierr,GF_ERR_ARG,'gf_stf_plan: unsupported force_stf = '//trim(tmp)// &
+        '; supported are 0 (Gaussian), 2 (step) and 4 (Meschede Gaussian)')
       return
     end select
 
@@ -1171,7 +1173,7 @@
 ! ratio = max |x| over the samples with t <-4 hdur_db, divided by max |x|
 ! over the trace. The conversion extends the record with zeros to the left,
 ! which is right only if the record really is zero there; the writer's
-! t0 = T_min/2 is meant to guarantee it, and this is the check that it did.
+! t0 >= gf_period/2 is meant to guarantee it, and this is the check that it did.
 ! Zero when there are no such samples, or the trace is identically zero --
 ! never a division.
 

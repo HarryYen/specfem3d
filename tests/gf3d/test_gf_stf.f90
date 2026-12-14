@@ -54,7 +54,7 @@
 
   use gf_par, only: t_gf_stf,t_gf_taxis,t_gf_source,GF_OK,GF_ERR_ARG, &
                     GF_STF_NONE,GF_STF_GAUSS,GF_STF_HEAVI,GF_STF_TRUNC, &
-                    GF_SRC_FORCE,GF_SRC_CMT
+                    GF_SRC_FORCE,GF_SRC_CMT,gf_errmsg
 
   use gf_stf
 
@@ -201,14 +201,15 @@
 
   write(*,'(a)') '1b. gf_default_t0'
 
-  ! a moment tensor: 1.5*hdur, which is 90 s for the shipped CMTSOLUTION
+  ! a moment tensor: 2.0*hdur in the Cartesian solver
+  ! (setup_sources_receivers.f90:543; globe uses 1.5*hdur)
   src%source_type = GF_SRC_CMT
   src%hdur = HCMT
   call gf_default_t0(src,t0,ierr)
   call gf_report_true('CMT: succeeded',ierr == GF_OK,nfail)
-  call gf_report('CMT: t0 = 1.5 hdur',abs(t0 - 1.5d0*HCMT)/(1.5d0*HCMT),1.d-15,nfail)
+  call gf_report('CMT: t0 = 2.0 hdur',abs(t0 - 2.0d0*HCMT)/(2.0d0*HCMT),1.d-15,nfail)
 
-  ! force_stf 0, 2 and 4 share the moment tensor's rule
+  ! force_stf 0, 2, 4, 5 and 6: 1.5*hdur
   src%source_type = GF_SRC_FORCE
   src%hdur = 45.d0
   src%force_stf = 0
@@ -223,6 +224,14 @@
   src%force_stf = 4
   call gf_default_t0(src,t0,ierr)
   call gf_report('force 4: t0 = 1.5 hdur',abs(t0 - 1.5d0*45.d0)/(1.5d0*45.d0),1.d-15,nfail)
+
+  src%force_stf = 5
+  call gf_default_t0(src,t0,ierr)
+  call gf_report('force 5: t0 = 1.5 hdur',abs(t0 - 1.5d0*45.d0)/(1.5d0*45.d0),1.d-15,nfail)
+
+  src%force_stf = 6
+  call gf_default_t0(src,t0,ierr)
+  call gf_report('force 6: t0 = 1.5 hdur',abs(t0 - 1.5d0*45.d0)/(1.5d0*45.d0),1.d-15,nfail)
 
   ! a Ricker carries its dominant frequency in hdur, and wants 1.2/f0
   src%force_stf = 1
@@ -838,8 +847,21 @@
   enddo
   call gf_cumsum(x,N,p)
 
+  ! Ricker, monochromatic, Brune, smoothed Brune: not Gaussian-family,
+  ! refused rather than passed through as the database Gaussian's response
   call gf_stf_plan(GF_SRC_FORCE,1,45.d0,HDB,DTG,GF_STF_TRUNC,stf,ierr)
-  call gf_report_true('force_stf 1 (Ricker): no conversion, GF_OK',stf%kind_stf == GF_STF_NONE .and. ierr == GF_OK,nfail)
+  call gf_report_true('force_stf 1 (Ricker): GF_ERR_ARG',ierr == GF_ERR_ARG,nfail)
+  call gf_stf_plan(GF_SRC_FORCE,3,45.d0,HDB,DTG,GF_STF_TRUNC,stf,ierr)
+  call gf_report_true('force_stf 3 (monochromatic): GF_ERR_ARG',ierr == GF_ERR_ARG,nfail)
+  call gf_stf_plan(GF_SRC_FORCE,5,45.d0,HDB,DTG,GF_STF_TRUNC,stf,ierr)
+  call gf_report_true('force_stf 5 (Brune): GF_ERR_ARG',ierr == GF_ERR_ARG,nfail)
+  call gf_stf_plan(GF_SRC_FORCE,6,45.d0,HDB,DTG,GF_STF_TRUNC,stf,ierr)
+  call gf_report_true('force_stf 6 (smoothed Brune): GF_ERR_ARG',ierr == GF_ERR_ARG,nfail)
+  call gf_report_true('  ... naming the supported types',index(gf_errmsg,'supported are 0') > 0,nfail)
+
+  ! GF_STF_NONE (a plan with no conversion) passes the trace through
+  stf = t_gf_stf()
+  call gf_report_true('GF_STF_NONE: no kernel',stf%kind_stf == GF_STF_NONE .and. stf%khalf == 0,nfail)
   allocate(w(-stf%khalf:stf%khalf))
   call gf_stf_kernel(stf,DTG,w)
   call gf_stf_apply(stf,DTG,w,p,x,N,y)
@@ -849,10 +871,6 @@
   enddo
   call gf_report_true('  pass-through is bitwise',nbad == 0,nfail)
   deallocate(w)
-
-  call gf_stf_plan(GF_SRC_FORCE,3,45.d0,HDB,DTG,GF_STF_TRUNC,stf,ierr)
-  call gf_report_true('force_stf 3 (monochromatic): no conversion, GF_OK', &
-                      stf%kind_stf == GF_STF_NONE .and. ierr == GF_OK,nfail)
 
   call gf_stf_plan(GF_SRC_CMT,0,HCMT,HDB,DTG,GF_STF_TRUNC,stf,ierr)
   call gf_report_true('CMT 60 s on the global grid: Heaviside, khalf = 543', &
@@ -1210,7 +1228,7 @@
   call check_taps('CMT 60 s, global grid',GF_SRC_CMT,0,HCMT,DTG,nfail)
   call check_taps('force_stf 0',GF_SRC_FORCE,0,45.d0,DTG,nfail)
   call check_taps('force_stf 4',GF_SRC_FORCE,4,45.d0,DTG,nfail)
-  call check_taps('force_stf 1',GF_SRC_FORCE,1,45.d0,DTG,nfail)
+  call check_taps('force_stf 2',GF_SRC_FORCE,2,45.d0,DTG,nfail)
   call check_taps('Heaviside guard',GF_SRC_CMT,0,5.d0,DTR,nfail)
   call check_taps('Gaussian guard',GF_SRC_FORCE,0,7.d0*SOURCE_DECAY_MIMIC_TRIANGLE,DTR,nfail)
 

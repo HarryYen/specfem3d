@@ -426,7 +426,7 @@
   !
   ! The database holds the response to the *reciprocal* run's source time
   ! function: a Gaussian of width hdur_db, Butterworth-lowpassed
-  ! (green_function_stf.F90:82). What a caller wants is the response to the
+  ! (green_function_stf.F90:156). What a caller wants is the response to the
   ! source time function specfem would use for the source file in hand.
   ! Both are members of the Gaussian family, so the conversion is one
   ! convolution, and `kind_stf` says with what. See gf_stf.F90.
@@ -450,12 +450,12 @@
 
     ! the Gaussian width that actually appears in the forward run's source
     ! time function: hdur_src/SOURCE_DECAY_MIMIC_TRIANGLE, specfem's
-    ! hdur_Gaussian (setup_sources_receivers.f90:777); hdur_src/pi for the
+    ! hdur_Gaussian (setup_sources_receivers.f90:480); hdur_src/pi for the
     ! Meschede Gaussian of force_stf = 4
     double precision :: hdur_target = 0.d0
 
     ! the database's Gaussian width, straight from the station attribute.
-    ! *Already* a width: green_function_stf.F90:69 sets it to T_min/10 and
+    ! *Already* a width: green_function_stf.F90:132 sets it to gf_period/10 and
     ! uses it undivided, so 1.628 must not be applied to it a second time.
     double precision :: hdur_db = 0.d0
 
@@ -478,9 +478,10 @@
   !-----------------------------------------------------------------
   ! the output time axis
   !
-  ! The stored axis starts at the database's own t0, which is
-  ! T_min_period/2 (setup_sources_receivers.f90:848-852) and has nothing to
-  ! do with any source. A forward run starts at 1.5*hdur, so a caller who
+  ! The stored axis starts at the database's own t0, at least
+  ! gf_period/2 (setup_sources_receivers.f90:557), which has nothing to
+  ! do with the source being extracted. A forward run starts at 2.0*hdur
+  ! for a CMT and 1.5*hdur for a force (gf_default_t0), so a caller who
   ! wants to lay the trace next to a forward one needs the axis extended
   ! to the left. Extension is by whole samples of the stored grid, with
   ! zeros: no resampling, so every sample the database supplied survives
