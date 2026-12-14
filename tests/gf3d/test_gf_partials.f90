@@ -45,21 +45,25 @@
 !----     at second order under step halving -- the finite difference is the
 !----     one with the O(dt^2) error, and the ratio says so.
 !----
-!---- Stage 8 (sections 5 to 10): the analytic centroid partials, ingredient
+!---- Stage 8 (sections 5 to 8): the analytic centroid partials, ingredient
 !---- by ingredient and then as a whole. The rule of this suite is that the
 !---- expected side shares no code with the routine under test; here that
 !---- means closed forms where they exist (the second derivatives of a
 !---- polynomial field on an affine element, the second derivatives of the
 !---- tri-quadratic map, which any central difference reproduces exactly)
-!---- and, for the geographic and rotational chains, Richardson-extrapolated
-!---- central differences of the *forward* routines -- finite differences
-!---- validating the analytic derivative, never the other way round. The
-!---- last section runs the production pipeline itself, from a geographic
-!---- position through location, strain, contraction and conversion, at
-!---- perturbed positions on a manufactured element, and compares with
-!---- the position weights contracted with the field and converted.
+!---- and, for the moment-tensor map, Richardson-extrapolated central
+!---- differences of the *forward* routine -- finite differences validating
+!---- the analytic derivative, never the other way round. (In the Cartesian
+!---- mesh that map does not depend on position, so its derivative is zero;
+!---- the source position Jacobian itself is tested in test_gf_geometry.)
+!---- The last section runs the production pipeline itself, from a source
+!---- file position (latorUTM, longorUTM, depth) through the UTM projection,
+!---- the elevation, location, strain, contraction and conversion, at
+!---- perturbed positions on a manufactured element at UTM magnitudes, and
+!---- compares with the position weights contracted with the field and
+!---- converted.
 !----
-!---- Section 11: the weights (gf_weights). The block contracted with each
+!---- Section 9: the weights (gf_weights). The block contracted with each
 !---- weight vector must give what the strain route gives -- the strain
 !---- traces of gf_strain_trace_d contracted by gf_moment_contract, with the
 !---- moment tensor, each rotated spherical unit tensor, and the per-sample
@@ -76,14 +80,16 @@
   use constants, only: PI,NGLLX,NGLLY,NGLLZ,NDIM,GAUSSALPHA,GAUSSBETA,CUSTOM_REAL
   use gf_par, only: NGNOD => GF_NGNOD
 
-  use gf_par, only: t_gf_stf,t_gf_taxis,GF_OK,GF_NCOMP, &
+  use gf_par, only: t_gfdb,t_gf_stf,t_gf_taxis,GF_OK,GF_NCOMP, &
                     GF_SRC_CMT,GF_SRC_FORCE,GF_STF_TRUNC,GF_STF_HEAVI,GF_STF_GAUSS
 
   use gf_shape3D, only: gf_shape3D_functions,gf_shape3D_functions_2nd,gf_shape3D_map,gf_shape3D_map_2nd
 
-  use gf_geometry, only: gf_geographic_to_Cartesian,gf_find_local_coords
+  use gf_shared_params, only: gf_init_shared_params
 
-  use gf_geo_chain, only: gf_spline_derivative,gf_geographic_jacobian
+  use gf_geometry, only: gf_source_xy,gf_find_local_coords
+
+  use gf_geo_chain, only: gf_source_jacobian
 
   use gf_interp, only: gf_interp_weights_deriv,gf_interp_weights_deriv2,gf_interp_trace_d
 
@@ -112,21 +118,18 @@
   double precision, parameter :: DTR  = 3.4d0                      ! stored spacing
   integer, parameter :: NTDB = 544, SS = 34
 
-  ! Earth, for the geographic chain
-  double precision, parameter :: R_EARTH = 6371000.d0
-
   ! a polynomial in three variables of total degree <= 4: coef(i,j,k) x^i y^j z^k
   integer, parameter :: PDEG = 4
 
   ! context shared with the program-level helpers geo_forward() and
-  ! pipeline() of sections 9 and 10 (an internal procedure cannot have
+  ! pipeline() of section 8 (an internal procedure cannot have
   ! internal procedures of its own)
-  integer, parameter :: NSPL = 80
-  double precision, dimension(NSPL) :: ct_rspl,ct_ell,ct_ell2
-  double precision, dimension(1) :: ct_nospl
+  ! ct_s0: the base source (latorUTM, longorUTM, depth in km); the
+  ! elevation is planar in the mesh, h = ct_elev0 + ct_gx (x - ct_xy0(1))
+  ! + ct_gy (y - ct_xy0(2)), with ct_xy0 the projected base position
   double precision, dimension(3) :: ct_s0
-  double precision :: ct_elev0,ct_glat,ct_glon
-  logical :: ct_ell_on
+  double precision, dimension(2) :: ct_xy0
+  double precision :: ct_elev0,ct_gx,ct_gy
   integer, parameter :: NTC = 60
   double precision, dimension(GF_NCOMP,GF_NCOMP,NGLLX,NGLLY,NGLLZ,NTC) :: ct_u
   double precision, dimension(NGNOD) :: ct_xelm,ct_yelm,ct_zelm
@@ -157,8 +160,6 @@
   call test_shape_2nd(nfail)
   call test_strain_gradient(nfail)
   call test_mt_deriv(nfail)
-  call test_spline_deriv(nfail)
-  call test_geo_jacobian(nfail)
   call test_full_chain(nfail)
   call test_weights(nfail)
 
@@ -494,7 +495,7 @@
 
   subroutine anchor_reference_coords(xiref)
 
-! reference (xi,eta,gamma) of the 27 anchors, from hex_nodes() -- as in
+! reference (xi,eta,gamma) of the 27 anchors, from usual_hex_nodes() -- as in
 ! test_gf_shape3D, so a node reordering breaks this test rather than
 ! decoupling it
 
@@ -504,7 +505,7 @@
   integer, dimension(NGNOD) :: iaddx,iaddy,iaddz
   integer :: ia
 
-  call hex_nodes(iaddx,iaddy,iaddz)
+  call usual_hex_nodes(NGNOD,iaddx,iaddy,iaddz)
   do ia = 1,NGNOD
     xiref(1,ia) = dble(iaddx(ia)) - 1.d0
     xiref(2,ia) = dble(iaddy(ia)) - 1.d0
@@ -688,47 +689,6 @@
 
   end subroutine poly_eval
 
-!
-!-------------------------------------------------------------------------------------------------
-!
-
-  subroutine ell_table(n,rspl,ell,ell2,r_at,ell_at,dell_at)
-
-! a manufactured ellipticity table: a smooth ell(r) on [0.55, 1.02] with
-! its exact end tangents, built by the solver's own spline_construction
-
-  implicit none
-  integer, intent(in) :: n
-  double precision, dimension(n), intent(out) :: rspl,ell,ell2
-  double precision, intent(in) :: r_at
-  double precision, intent(out) :: ell_at,dell_at
-
-  double precision :: yp1,ypn
-  integer :: i
-
-  do i = 1,n
-    rspl(i) = 0.55d0 + (1.02d0 - 0.55d0)*dble(i-1)/dble(n-1)
-    ell(i) = ell_fun(rspl(i))
-  enddo
-  yp1 = dell_fun(rspl(1))
-  ypn = dell_fun(rspl(n))
-  call spline_construction(rspl,ell,n,yp1,ypn,ell2)
-  ell_at = ell_fun(r_at)
-  dell_at = dell_fun(r_at)
-
-  end subroutine ell_table
-
-  double precision function ell_fun(r)
-  implicit none
-  double precision, intent(in) :: r
-  ell_fun = 3.35d-3*(1.d0 + 0.3d0*r**2 - 0.15d0*r**3 + 0.05d0*sin(7.d0*r))
-  end function ell_fun
-
-  double precision function dell_fun(r)
-  implicit none
-  double precision, intent(in) :: r
-  dell_fun = 3.35d-3*(0.6d0*r - 0.45d0*r**2 + 0.35d0*cos(7.d0*r))
-  end function dell_fun
 
 !
 !-------------------------------------------------------------------------------------------------
@@ -1006,7 +966,9 @@
   subroutine test_mt_deriv(nfail)
 
 ! d M_cart / d theta and d phi against a Richardson central difference of
-! gf_rotate_moment_tensor, over random orientations and tensors
+! gf_rotate_moment_tensor, over random angles and tensors. The Cartesian
+! map ignores the angles, so both sides are zero; the check stays so that
+! the chain-rule term of the position partials is pinned to the map.
 
   implicit none
   integer, intent(inout) :: nfail
@@ -1016,7 +978,7 @@
   double precision :: theta,phi,h,worst_t,worst_p,ref
   integer :: itrial,v
 
-  write(*,'(a)') '7. moment-tensor rotation derivative'
+  write(*,'(a)') '7. moment-tensor map derivative (zero in a Cartesian mesh)'
 
   call gf_lcg_seed(3141)
   worst_t = 0.d0
@@ -1053,143 +1015,6 @@
 
   end subroutine test_mt_deriv
 
-!
-!-------------------------------------------------------------------------------------------------
-!
-
-  subroutine test_spline_deriv(nfail)
-
-! the spline's derivative against a Richardson difference of
-! spline_evaluation on a manufactured table
-
-  implicit none
-  integer, intent(inout) :: nfail
-
-  integer, parameter :: N = 80
-  double precision, dimension(N) :: rspl,ell,ell2
-  double precision :: r,dy,yp,ym,d1,d2,h,worst,worst_fun,ell_at,dell_at,ref
-  integer :: itrial,ierr
-
-  write(*,'(a)') '8. spline derivative'
-
-  call ell_table(N,rspl,ell,ell2,1.d0,ell_at,dell_at)
-  call gf_lcg_seed(577)
-  worst = 0.d0
-  worst_fun = 0.d0
-  ref = abs(dell_fun(0.8d0))
-  h = 1.d-4
-  do itrial = 1,50
-    r = gf_rand_range(0.56d0,1.01d0)
-    call gf_spline_derivative(rspl,ell,ell2,N,r,dy,ierr)
-    call spline_evaluation(rspl,ell,ell2,N,r + h,yp)
-    call spline_evaluation(rspl,ell,ell2,N,r - h,ym)
-    d1 = (yp - ym)/(2.d0*h)
-    call spline_evaluation(rspl,ell,ell2,N,r + h/2.d0,yp)
-    call spline_evaluation(rspl,ell,ell2,N,r - h/2.d0,ym)
-    d2 = (4.d0*(yp - ym)/h - d1)/3.d0
-    worst = max(worst,abs(dy - d2)/ref)
-    worst_fun = max(worst_fun,abs(dy - dell_fun(r))/ref)
-  enddo
-  call gf_report_true('gf_spline_derivative returns GF_OK        ',ierr == GF_OK,nfail)
-  call gf_report('spline derivative vs Richardson FD        ',worst,1.d-9,nfail)
-  write(*,'(a,es10.3,a)') '     (vs the function it interpolates: ',worst_fun,', the table''s own error)'
-
-  end subroutine test_spline_deriv
-
-!
-!-------------------------------------------------------------------------------------------------
-!
-
-  subroutine test_geo_jacobian(nfail)
-
-! d(x,y,z)/d(lat,lon,depth) against a Richardson difference of the forward
-! map: spherical; elliptical with the manufactured table; and with a
-! synthetic elevation field whose gradient is known
-
-  implicit none
-  integer, intent(inout) :: nfail
-
-  double precision, dimension(NDIM,3) :: dxds,fd,fd2
-  double precision, dimension(NDIM) :: xyz,xp,xm,e_r
-  double precision, dimension(3) :: sp,sm,hs
-  double precision :: theta,phi,r_surface,dtheta_dlat,dphi_dlon,worst,ref,ell_at,dell_at,worst_dep,worst_exact
-  integer :: icase,ia,ierr,itrial
-
-  write(*,'(a)') '9. geographic chain rule'
-
-  call ell_table(NSPL,ct_rspl,ct_ell,ct_ell2,1.d0,ell_at,dell_at)
-  ct_nospl(1) = 0.d0
-  hs(1) = 1.d-3 ; hs(2) = 1.d-3 ; hs(3) = 5.d-2
-  call gf_lcg_seed(1618)
-
-  do icase = 1,3
-    ct_ell_on = (icase >= 2)
-    worst = 0.d0
-    worst_dep = 0.d0
-    worst_exact = 0.d0
-    do itrial = 1,6
-      if (itrial == 1) then
-        ct_s0(1) = -5.812d0 ; ct_s0(2) = -75.27d0 ; ct_s0(3) = 122.6d0
-      else
-        ct_s0(1) = gf_rand_range(-80.d0,80.d0)
-        ct_s0(2) = gf_rand_range(-180.d0,180.d0)
-        ct_s0(3) = gf_rand_range(1.d0,600.d0)
-      endif
-      ! a synthetic elevation with a known gradient, in metres per degree
-      if (icase == 3) then
-        ct_elev0 = 800.d0 ; ct_glat = 1500.d0 ; ct_glon = -900.d0
-      else
-        ct_elev0 = 0.d0 ; ct_glat = 0.d0 ; ct_glon = 0.d0
-      endif
-
-      if (ct_ell_on) then
-        call gf_geographic_jacobian(ct_s0(1),ct_s0(2),ct_s0(3),ct_ell_on,ct_elev0,ct_glat,ct_glon, &
-                                    NSPL,ct_rspl,ct_ell,ct_ell2,R_EARTH,dxds,dtheta_dlat,dphi_dlon,ierr)
-      else
-        call gf_geographic_jacobian(ct_s0(1),ct_s0(2),ct_s0(3),ct_ell_on,ct_elev0,ct_glat,ct_glon, &
-                                    0,ct_nospl,ct_nospl,ct_nospl,R_EARTH,dxds,dtheta_dlat,dphi_dlon,ierr)
-      endif
-      if (ierr /= GF_OK) then
-        call gf_report_true('gf_geographic_jacobian returns GF_OK',.false.,nfail)
-        return
-      endif
-
-      ! Richardson central differences of the forward map
-      do ia = 1,3
-        sp(:) = ct_s0(:) ; sp(ia) = sp(ia) + hs(ia)
-        sm(:) = ct_s0(:) ; sm(ia) = sm(ia) - hs(ia)
-        call geo_forward(sp,xp,theta,phi,r_surface)
-        call geo_forward(sm,xm,theta,phi,r_surface)
-        fd(:,ia) = (xp(:) - xm(:))/(2.d0*hs(ia))
-        sp(:) = ct_s0(:) ; sp(ia) = sp(ia) + hs(ia)/2.d0
-        sm(:) = ct_s0(:) ; sm(ia) = sm(ia) - hs(ia)/2.d0
-        call geo_forward(sp,xp,theta,phi,r_surface)
-        call geo_forward(sm,xm,theta,phi,r_surface)
-        fd2(:,ia) = (xp(:) - xm(:))/hs(ia)
-        fd(:,ia) = (4.d0*fd2(:,ia) - fd(:,ia))/3.d0
-      enddo
-      ref = maxval(abs(dxds(:,1:2)))
-      worst = max(worst,maxval(abs(fd(:,1:2) - dxds(:,1:2)))/ref)
-      worst_dep = max(worst_dep,maxval(abs(fd(:,3) - dxds(:,3)))/maxval(abs(dxds(:,3))))
-
-      ! depth: exactly -(1000/R) e_r
-      call geo_forward(ct_s0,xyz,theta,phi,r_surface)
-      e_r(:) = xyz(:)/sqrt(sum(xyz**2))
-      worst_exact = max(worst_exact,maxval(abs(dxds(:,3) + (1000.d0/R_EARTH)*e_r(:)))/(1000.d0/R_EARTH))
-    enddo
-    select case (icase)
-    case (1)
-      call gf_report('spherical: dx/dlat, dx/dlon vs Richardson FD',worst,1.d-9,nfail)
-    case (2)
-      call gf_report('elliptical: dx/dlat, dx/dlon vs Richardson FD',worst,1.d-9,nfail)
-    case (3)
-      call gf_report('with topography gradient: vs Richardson FD  ',worst,1.d-9,nfail)
-    end select
-    call gf_report('  dx/ddepth vs Richardson FD                ',worst_dep,1.d-9,nfail)
-    call gf_report('  dx/ddepth == -(1000/R) e_r, closed form   ',worst_exact,1.d-12,nfail)
-  enddo
-
-  end subroutine test_geo_jacobian
 
 !
 !-------------------------------------------------------------------------------------------------
@@ -1197,9 +1022,10 @@
 
   subroutine test_full_chain(nfail)
 
-! the whole chain: the production pipeline -- geographic map, Newton
-! location in a manufactured element, weights, strain, contraction with
-! the rotated moment tensor, conversion -- run at perturbed positions and
+! the whole chain: the production pipeline -- UTM projection and depth to
+! z, Newton location in a manufactured element, weights, strain,
+! contraction with the moment tensor, conversion -- run at perturbed
+! positions and
 ! Richardson-differenced, against the position weights (gf_weights_loc)
 ! contracted with the field and converted, at the base position
 
@@ -1222,28 +1048,34 @@
   double precision, dimension(NDIM,NGNOD) :: xiref
   double precision, dimension(NDIM) :: xc,xi0,xyz0,xyz,xnode,xloc,grad
   double precision, dimension(3) :: sp,sm,hs
-  double precision :: theta0,phi0,r_surface,scale,val,jacobian,t,q,worst,ref
-  double precision :: dtheta_dlat,dphi_dlon,ell_at,dell_at
+  double precision :: scale,val,jacobian,t,q,worst,ref
+  double precision :: dtheta_dlat,dphi_dlon
+  type(t_gfdb) :: db
   integer :: a,p,i,j,k,it,ia,ierr,nbad
-  character(len=8), dimension(3), parameter :: pname = (/ 'lat     ','lon     ','depth   ' /)
+  character(len=9), dimension(3), parameter :: pname = (/ 'latorUTM ','longorUTM','depth    ' /)
 
-  write(*,'(a)') '10. the whole chain: position weights vs Richardson FD of the pipeline'
+  write(*,'(a)') '8. the whole chain: position weights vs Richardson FD of the pipeline'
 
   call anchor_reference_coords(xiref)
   call gll_points(ct_xigll,ct_yigll,ct_zigll)
-  call ell_table(NSPL,ct_rspl,ct_ell,ct_ell2,1.d0,ell_at,dell_at)
-  ct_ell_on = .true.
   call gf_lcg_seed(4242)
 
-  ! the source, on an elliptical planet with a synthetic elevation field
-  ct_s0(1) = -5.812d0 ; ct_s0(2) = -75.27d0 ; ct_s0(3) = 122.6d0
-  ct_elev0 = 800.d0 ; ct_glat = 1500.d0 ; ct_glon = -900.d0
-  call geo_forward(ct_s0,xyz0,theta0,phi0,r_surface)
+  ! a UTM mesh, zone 11
+  db%suppress_utm = .false.
+  db%utm_zone = 11
+  call gf_init_shared_params(db,ierr)
+  call gf_report_true('UTM zone 11 installed                      ',ierr == GF_OK,nfail)
 
-  ! an affine element of half-width 1e-2 (64 km) with the source inside it
-  ! but off centre, and a curvature-free geometry so that the interpolant
-  ! is exact for the quartic field
-  call random_affine(1.d-2,xc,amat)
+  ! the source, below a sloping free surface
+  ct_s0(1) = 33.43d0 ; ct_s0(2) = -118.07d0 ; ct_s0(3) = 3.2d0
+  call gf_source_xy(ct_s0(1),ct_s0(2),ct_xy0(1),ct_xy0(2))
+  ct_elev0 = 800.d0 ; ct_gx = 0.03d0 ; ct_gy = -0.02d0
+  call geo_forward(ct_s0,xyz0)
+
+  ! an affine element of half-width 2 km with the source inside it but off
+  ! centre, and a curvature-free geometry so that the interpolant is exact
+  ! for the quartic field
+  call random_affine(2.d3,xc,amat)
   xi0(1) = -0.1d0 ; xi0(2) = 0.2d0 ; xi0(3) = -0.15d0
   xc(:) = xyz0(:) - (amat(:,1)*xi0(1) + amat(:,2)*xi0(2) + amat(:,3)*xi0(3))
   cmat(:,:,:) = 0.d0
@@ -1299,10 +1131,14 @@
   call gf_interp_weights_deriv2(xi0(1),xi0(2),xi0(3),hxi,hpxi,hppxi,heta,hpeta,hppeta,hgam,hpgam,hppgam)
   call gf_strain_dweights(hxi,hpxi,heta,hpeta,hgam,hpgam,jinv,dw)
   call gf_strain_ddweights(hxi,hpxi,hppxi,heta,hpeta,hppeta,hgam,hpgam,hppgam,jinv,djinv,ddw)
-  call gf_rotate_moment_tensor(theta0,phi0,ct_msph,m_cart)
-  call gf_rotate_moment_tensor_deriv(theta0,phi0,ct_msph,dm_dtheta,dm_dphi)
-  call gf_geographic_jacobian(ct_s0(1),ct_s0(2),ct_s0(3),.true.,ct_elev0,ct_glat,ct_glon, &
-                              NSPL,ct_rspl,ct_ell,ct_ell2,R_EARTH,dxds,dtheta_dlat,dphi_dlon,ierr)
+  ! the moment tensor and its (zero) position derivative, and the source
+  ! position Jacobian with the elevation gradient; the angular chain
+  ! factors are zero in a Cartesian mesh
+  call gf_rotate_moment_tensor(0.d0,0.d0,ct_msph,m_cart)
+  call gf_rotate_moment_tensor_deriv(0.d0,0.d0,ct_msph,dm_dtheta,dm_dphi)
+  call gf_source_jacobian(.false.,.false.,ct_s0(1),ct_s0(2),ct_s0(3),(/ ct_gx,ct_gy /),dxds,ierr)
+  dtheta_dlat = 0.d0
+  dphi_dlon = 0.d0
   ! the analytic partials: the position weights, contracted with the field
   ! and converted as gf_seis converts every trace
   call gf_weights_loc(dw,ddw,m_cart,dm_dtheta,dm_dphi,dtheta_dlat,dphi_dlon,jinv,dxds,wloc)
@@ -1320,6 +1156,7 @@
 
   !--- the finite difference of the production pipeline ----------------------
 
+  ! about 100 m horizontally, 50 m in depth, inside the 2 km element
   hs(1) = 1.d-3 ; hs(2) = 1.d-3 ; hs(3) = 5.d-2
   do ia = 1,3
     sp(:) = ct_s0(:) ; sp(ia) = sp(ia) + hs(ia)
@@ -1355,7 +1192,7 @@
 !
 ! Real interpolation and derivative tables at a random reference point, a
 ! random inverse Jacobian and its derivative, a random moment tensor and
-! geographic chain: the identities hold for any of them. Errors are relative
+! position chain: the identities hold for any of them. Errors are relative
 ! to each column's peak over components and samples.
 
   implicit none
@@ -1392,7 +1229,7 @@
   integer :: a,t,b,mm,v,ia,p,i,j,k
   character(len=4), dimension(GF_NW_LOC), parameter :: lname = (/ 'lat ','lon ','dep ' /)
 
-  write(*,'(a)') '11. the weights against the strain route'
+  write(*,'(a)') '9. the weights against the strain route'
 
   call gf_lcg_seed(5151)
 
@@ -1570,7 +1407,7 @@
 
   subroutine weights_contract(nt,u,w,out)
 
-! out(a,t) = SUM_{p,ijk} u(a,p,ijk,t) w(p,ijk), the contraction section 11 tests
+! out(a,t) = SUM_{p,ijk} u(a,p,ijk,t) w(p,ijk), the contraction section 9 tests
 
   implicit none
   integer, intent(in) :: nt
@@ -1617,27 +1454,20 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine geo_forward(s,xyz,theta,phi,r_surface)
+  subroutine geo_forward(s,xyz)
 
-! the forward geographic map with the synthetic elevation field of the
-! program-level context: elev = elev0 + g_lat (lat - lat0) + g_lon (lon - lon0)
+! the source position map with the planar elevation of the program-level
+! context: (x, y) = utm_geo(longorUTM, latorUTM), z = h(x, y) - 1000 depth
 
   implicit none
   double precision, dimension(3), intent(in) :: s
   double precision, dimension(NDIM), intent(out) :: xyz
-  double precision, intent(out) :: theta,phi,r_surface
 
   double precision :: elev
-  integer :: ierr
 
-  elev = ct_elev0 + ct_glat*(s(1) - ct_s0(1)) + ct_glon*(s(2) - ct_s0(2))
-  if (ct_ell_on) then
-    call gf_geographic_to_Cartesian(s(1),s(2),s(3),ct_ell_on,elev,NSPL,ct_rspl,ct_ell,ct_ell2,R_EARTH, &
-                                    xyz,theta,phi,r_surface,ierr)
-  else
-    call gf_geographic_to_Cartesian(s(1),s(2),s(3),ct_ell_on,elev,0,ct_nospl,ct_nospl,ct_nospl,R_EARTH, &
-                                    xyz,theta,phi,r_surface,ierr)
-  endif
+  call gf_source_xy(s(1),s(2),xyz(1),xyz(2))
+  elev = ct_elev0 + ct_gx*(xyz(1) - ct_xy0(1)) + ct_gy*(xyz(2) - ct_xy0(2))
+  xyz(3) = elev - 1000.d0*s(3)
 
   end subroutine geo_forward
 
@@ -1647,9 +1477,9 @@
 
   subroutine pipeline(s,seis)
 
-! the production sequence on the manufactured element of section 10:
-! geographic map, Newton location, weights, strain, contraction with the
-! rotated moment tensor, conversion
+! the production sequence on the manufactured element of section 8:
+! source position map, Newton location, weights, strain, contraction with
+! the moment tensor, conversion
 
   implicit none
   double precision, dimension(3), intent(in) :: s
@@ -1665,16 +1495,16 @@
   double precision, dimension(NTC) :: trace
   double precision, dimension(ct_nt) :: xpad,y
   double precision, dimension(0:ct_nt) :: pp
-  double precision :: th,ph,rs,jac
+  double precision :: jac
   integer :: ic,itl,ie
 
-  call geo_forward(s,xt,th,ph,rs)
+  call geo_forward(s,xt)
   call gf_find_local_coords(ct_xelm,ct_yelm,ct_zelm,ct_xigll,ct_yigll,ct_zigll,xt,3,3,3, &
                             xil(1),xil(2),xil(3),xm,jl,jac,ie)
   call gf_interp_weights_deriv(xil(1),xil(2),xil(3),hx,hpx,hy,hpy,hz,hpz)
   call gf_strain_dweights(hx,hpx,hy,hpy,hz,hpz,jl,dwl)
   call gf_strain_trace_d(ct_u,dwl,NTC,epsl)
-  call gf_rotate_moment_tensor(th,ph,ct_msph,mcl)
+  call gf_rotate_moment_tensor(0.d0,0.d0,ct_msph,mcl)
   do ic = 1,GF_NCOMP
     do itl = 1,NTC
       call gf_moment_contract(mcl,epsl(:,ic,itl),trace(itl))
