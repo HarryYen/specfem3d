@@ -31,6 +31,7 @@ tests=( compilations \
         specfem3D \
         auxiliaries \
         tomography \
+        gf3d \
       )
 
 # running tests
