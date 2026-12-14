@@ -157,7 +157,7 @@ $(gf3d_OBJECTS): S = ${S_TOP}/src/gf3d
 ## intra-directory dependencies
 $O/gf_shared_params.gf3d.o: $O/gf_par.gf3d.o
 $O/gf_shape3D.gf3d.o: $O/gf_par.gf3d.o
-$O/gf_geometry.gf3d.o: $O/gf_par.gf3d.o $O/gf_shape3D.gf3d.o
+$O/gf_geometry.gf3d.o: $O/gf_par.gf3d.o $O/gf_shape3D.gf3d.o $O/gf_interp.gf3d.o
 $O/gf_geo_chain.gf3d.o: $O/gf_par.gf3d.o $O/gf_geometry.gf3d.o
 $O/gf_interp.gf3d.o: $O/gf_par.gf3d.o
 $O/gf_strain.gf3d.o: $O/gf_par.gf3d.o
