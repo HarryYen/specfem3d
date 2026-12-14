@@ -500,6 +500,9 @@ SUBDIRS = \
 	tomography \
 	$(EMPTY_MACRO)
 
+# Green function database extraction - gf3d
+SUBDIRS += gf3d
+
 # default targets for the pure Fortran version
 DEFAULT = \
 	xdecompose_mesh \
