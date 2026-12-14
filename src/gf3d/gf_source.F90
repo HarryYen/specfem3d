@@ -28,43 +28,60 @@
 !----
 !---- Reading a seismic source.
 !----
-!---- A thin wrapper over src/specfem3D/get_force.f90 (and, from Stage 4,
-!---- get_cmt.f90) rather than a second parser. That is the whole point of
-!---- going in-repo: those readers also apply the non-dimensionalisation --
+!---- A thin wrapper over src/specfem3D/get_force.f90 and get_cmt.f90
+!---- rather than a second parser. That is the whole point of going
+!---- in-repo: those readers also apply the unit conversion and the
+!---- half-duration clamps --
 !----
-!----     scaleF = RHOAV * R_PLANET**4 * PI*GRAV*RHOAV      (get_force.f90:289)
-!----     scaleM = 1.d7 * RHOAV * R_PLANET**5 * PI*GRAV*RHOAV  (get_cmt.f90:426)
+!----     moment tensor: dyne-cm * 1.d-7 -> N.m           (get_cmt.f90)
+!----     force:         factor force source, already N  (get_force.f90)
 !----
 !---- so the amplitude scaling comes from the solver's own source and cannot
 !---- drift away from it. A pure scale error is invisible in waveform shape
 !---- and fatal for a moment inversion, which is exactly the kind of mistake
 !---- a re-implementation would be free to make.
 !----
-!---- PR 1 gave both readers a required `filename` argument for this; pass
-!---- '' to get the solver's usual DATA/FORCESOLUTION behaviour.
+!---- Both readers take the file name as their first argument, a
+!---- character(len=MAX_STRING_LEN), and a user_source_time_function array
+!---- of shape (NSTEP_STF,NSOURCES_STF) that stays untouched because
+!---- gf_shared_params turns USE_EXTERNAL_SOURCE_FILE off. They call
+!---- read_external_stf() only when it is on; gf_mpi_stubs provides a stub.
+!----
+!---- Coordinate labels (spec A11)
+!---- ----------------------------
+!---- The readers take the number after the ':' and ignore the label, so a
+!---- file may say `latitude:` or `latorUTM:`. A file that says `latitude`/
+!---- `longitude` gives geographic coordinates, which mean nothing in a mesh
+!---- built with SUPPRESS_UTM_PROJECTION; gf_check_coord_labels refuses that
+!---- combination before the reader runs.
+!----
+!---- Units of the position: latorUTM and longorUTM in degrees (in m when
+!---- the database has SUPPRESS_UTM_PROJECTION), depth in km (z in m when it
+!---- has USE_SOURCES_RECEIVERS_Z), exactly as the files give them.
 !----
 !---- What lives outside the readers, and is a silent bug if missed
 !---- ------------------------------------------------------------
-!---- * get_force stores the dominant frequency f0 in `hdur`, not a half
-!----   duration. get_cmt stores the raw *triangle* half duration; the
-!----   conversion to a Gaussian width is hdur/SOURCE_DECAY_MIMIC_TRIANGLE
-!----   and happens at setup_sources_receivers.f90:777, in the caller.
+!---- * get_force stores its `f0:` field in `hdur` (a Gaussian half
+!----   duration for types 0 and 2, a dominant frequency for a Ricker).
+!----   get_cmt stores the raw *triangle* half duration; the conversion to a
+!----   Gaussian width is hdur/SOURCE_DECAY_MIMIC_TRIANGLE and happens at
+!----   setup_sources_receivers.f90:480, in the caller (both kinds).
 !---- * Both zero `tshift_src` when NSOURCES == 1 and return the original in
-!----   min_tshift_src_original (29.0 s for the shipped example), so t = 0 is
-!----   the centroid time. Those seconds are origin-time metadata for Stage
+!----   min_tshift_src_original, so t = 0 is the centroid time. Those seconds are origin-time metadata for Stage
 !----   10's SAC headers, not part of the trace.
 !----
 !---- The `stop`s in the readers, and the way round them (Stage 9)
 !---- -----------------------------------------------------------
-!---- get_force `stop`s on malformed input (get_force.f90:240,248,272) and
-!---- get_cmt on a missing file (:103), which breaks this library's no-stop
+!---- get_force `stop`s on malformed input (a zero period or rise time, an
+!---- unknown force type, a zero direction vector) and both readers on a
+!---- missing file, which breaks this library's no-stop
 !---- invariant. A `stop` inside lib/libgf3d.so kills the calling Python
 !---- interpreter with no traceback, so the C facade must not be able to
 !---- reach one.
 !----
 !---- The common case -- a missing file -- is pre-empted below with an
 !---- inquire(). For the rest, Stage 9 does not fork the readers (that would
-!---- give up the scaleF/scaleM reuse that motivates using them) and does not
+!---- give up the arithmetic reuse that motivates using them) and does not
 !---- add a validating pre-pass (that would amount to a second parser).
 !---- Instead the *file* route stays exactly as it is, for xgf3d and for a
 !---- Fortran caller, and the C/Python route never enters it: the caller
@@ -98,6 +115,7 @@
   public :: gf_source_set_cmt
   public :: gf_source_set_force
   public :: gf_detect_source_type
+  public :: gf_check_coord_labels
   public :: gf_force_direction
   public :: gf_print_source
 
@@ -112,11 +130,12 @@
 ! reads a FORCESOLUTION through the solver's own get_force()
 !
 ! The database supplies the solver time step the reciprocal runs used.
-! get_force needs it because several of its source time function branches
-! clamp hdur to 5*DT (get_force.f90:223,234,246), and a different DT here
-! would put a different floor on the source it reports.
+! get_force reads it from shared_parameters (gf_shared_params sets it)
+! because several of its source time function branches clamp hdur to 5*DT,
+! and a different DT here would put a different floor on the source it
+! reports.
 
-  use constants, only: MAX_STRING_LEN
+  use constants, only: MAX_STRING_LEN,CUSTOM_REAL
 
   implicit none
 
@@ -136,6 +155,8 @@
   double precision, dimension(NSOURCES) :: comp_E,comp_N,comp_Z_UP
   integer, dimension(NSOURCES) :: force_stf
   double precision :: min_tshift_src_original,dt
+  real(kind=CUSTOM_REAL), dimension(1,1) :: user_stf
+  character(len=MAX_STRING_LEN) :: fname
   logical :: exists
 
   src = t_gf_source()
@@ -157,17 +178,22 @@
     return
   endif
 
-  ! get_force.f90:103 stops on a missing file, so catch that here: it is by
-  ! far the most likely way a caller gets this wrong
+  ! get_force stops on a missing file, so catch that here: it is by far
+  ! the most likely way a caller gets this wrong
   inquire(file=trim(filename),exist=exists)
   if (.not. exists) then
     call gf_set_error(ierr,GF_ERR_NO_FILE,'no such FORCESOLUTION file: '//trim(filename))
     return
   endif
 
-  call get_force(tshift_src,hdur,lat,lon,depth,dt,NSOURCES, &
+  ! spec A11: geographic labels on a mesh that is not in UTM
+  call gf_check_coord_labels(filename,db%suppress_utm,ierr)
+  if (ierr /= GF_OK) return
+
+  fname = filename
+  call get_force(fname,tshift_src,hdur,lat,lon,depth,NSOURCES, &
                  min_tshift_src_original,force_stf,factor_force_source, &
-                 comp_E,comp_N,comp_Z_UP,trim(filename))
+                 comp_E,comp_N,comp_Z_UP,user_stf)
 
   src%source_type = GF_SRC_FORCE
   src%filename = filename
@@ -176,8 +202,8 @@
   src%longitude = lon(1)
   src%depth     = depth(1)
 
-  ! for a force source this is the dominant frequency f0, not a half
-  ! duration; the name is get_force's
+  ! the file's f0: field (a half duration for types 0 and 2); the name is
+  ! get_force's
   src%hdur = hdur(1)
 
   src%tshift_src = tshift_src(1)
@@ -207,17 +233,16 @@
 !
 !  1. `hdur` comes back as the raw *triangle* half duration. The conversion
 !     to a Gaussian width is hdur/SOURCE_DECAY_MIMIC_TRIANGLE and happens at
-!     setup_sources_receivers.f90:777, in the caller. Miss it and every
+!     setup_sources_receivers.f90:480, in the caller. Miss it and every
 !     trace is wrong by a factor of 1.628 in duration. gf_stf applies it in
 !     Stage 5; nothing here does.
 !  2. `tshift_src` is zeroed when NSOURCES == 1 and the original returned in
-!     min_tshift_src_original (29.0 s for the shipped example), so t = 0 is
-!     the centroid time. Those seconds are origin-time metadata for Stage
-!     10's SAC headers, not part of the trace.
-!  3. EXTERNAL_SOURCE_TIME_FUNCTION (constants.h:337, currently .false.)
-!     zeroes hdur entirely if it is ever flipped.
+!     min_tshift_src_original, so t = 0 is the centroid time. Those seconds
+!     are origin-time metadata, not part of the trace.
+!  3. USE_EXTERNAL_SOURCE_FILE (shared_parameters) zeroes hdur entirely;
+!     gf_shared_params turns it off.
 
-  use constants, only: MAX_STRING_LEN,PI,GRAV
+  use constants, only: MAX_STRING_LEN,CUSTOM_REAL
 
   implicit none
 
@@ -234,6 +259,8 @@
   double precision, dimension(6,NSOURCES) :: moment_tensor
   double precision :: min_tshift_src_original,sec,dt
   integer :: yr,jda,mo,da,ho,mi
+  real(kind=CUSTOM_REAL), dimension(1,1) :: user_stf
+  character(len=MAX_STRING_LEN) :: fname
   logical :: exists
 
   src = t_gf_source()
@@ -255,16 +282,21 @@
     return
   endif
 
-  ! get_cmt.f90:103 stops on a missing file
+  ! get_cmt stops on a missing file
   inquire(file=trim(filename),exist=exists)
   if (.not. exists) then
     call gf_set_error(ierr,GF_ERR_NO_FILE,'no such CMTSOLUTION file: '//trim(filename))
     return
   endif
 
-  call get_cmt(yr,jda,mo,da,ho,mi,sec, &
+  ! spec A11: geographic labels on a mesh that is not in UTM
+  call gf_check_coord_labels(filename,db%suppress_utm,ierr)
+  if (ierr /= GF_OK) return
+
+  fname = filename
+  call get_cmt(fname,yr,jda,mo,da,ho,mi,sec, &
                tshift_src,hdur,lat,lon,depth,moment_tensor, &
-               dt,NSOURCES,min_tshift_src_original,trim(filename))
+               dt,NSOURCES,min_tshift_src_original,user_stf)
 
   src%source_type = GF_SRC_CMT
   src%filename = filename
@@ -279,15 +311,13 @@
   src%tshift_src = tshift_src(1)
   src%min_tshift_src_original = min_tshift_src_original
 
-  ! (Mrr,Mtt,Mpp,Mrt,Mrp,Mtp), non-dimensional: get_cmt.f90:426 has already
-  ! divided by scaleM = 1.d7 * RHOAV * R_PLANET**5 * PI*GRAV*RHOAV
+  ! (Mrr,Mtt,Mpp,Mrt,Mrp,Mtp) in N.m: get_cmt has already multiplied the
+  ! file's dyne-cm by 1.d-7
   src%moment_tensor(1:6) = moment_tensor(1:6,1)
 
-  ! the same scaleM, in get_cmt's own expression (get_cmt.f90:426) but from
-  ! the handle rather than the module variables it installed: get_cmt does
-  ! not return the factor, and the moment-tensor partials are per dyne-cm,
-  ! i.e. per unit of what the file says, so it has to be known here.
-  src%scale_moment = 1.d7 * db%RHOAV * (db%R_PLANET**5) * PI*GRAV*db%RHOAV
+  ! the inverse of that factor: the moment-tensor partials are per dyne-cm,
+  ! i.e. per unit of what the file says, so it has to be known here
+  src%scale_moment = 1.d7
 
   src%yr = yr ; src%jda = jda ; src%mo = mo
   src%da = da ; src%ho = ho ; src%mi = mi
@@ -314,33 +344,32 @@
 ! Everything get_cmt does to the numbers *after* it has parsed them is
 ! applied here, line by line, so that the two routes cannot drift:
 !
-!   get_cmt.f90:397     hdur = max(hdur, 5*DT). Unconditional in the current
-!                       source: the USE_FORCE_POINT_SOURCE branch above it
-!                       (:387-393) is commented out. A null half duration
+!   get_cmt.f90:367-374 hdur = max(hdur, 5*DT); with USE_RICKER_TIME_FUNCTION
+!                       max(hdur, TINYVAL) instead. A null half duration
 !                       means a Heaviside, replaced by a very short error
 !                       function.
 !   get_cmt.f90:405     NOISE_TOMOGRAPHY /= 0 zeroes hdur entirely
-!   get_cmt.f90:408     EXTERNAL_SOURCE_TIME_FUNCTION does the same
-!                       (constants.h:337, .false.); both are no-ops under
-!                       the settings gf_shared_params installs, and both are
-!                       mirrored so that flipping either cannot make the two
-!                       routes disagree
+!   get_cmt.f90:408     USE_EXTERNAL_SOURCE_FILE does the same; this and the
+!                       two flags above are fixed by gf_shared_params, and
+!                       all three are mirrored so that changing one cannot
+!                       make the two routes disagree
 !   get_cmt.f90:411-413 NSOURCES == 1 zeroes tshift_src and returns the file's
 !                       value in min_tshift_src_original, so t = 0 is the
 !                       centroid time
-!   get_cmt.f90:427-428 scaleM, and the moment tensor divided by it
+!   get_cmt.f90:429     moment_tensor * 1.d-7, dyne-cm to N.m
 !
 ! `moment_dynecm` is (Mrr,Mtt,Mpp,Mrt,Mrp,Mtp) in dyne-cm, i.e. the
-! CMTSOLUTION's own numbers and units. `depth_km` is km, `hdur` the raw
+! CMTSOLUTION's own numbers and units. `lat` and `lon` are latorUTM and
+! longorUTM, `depth_km` is km (z in m with USE_SOURCES_RECEIVERS_Z), `hdur` the raw
 ! triangle half duration in seconds, `time_shift` the file's `time shift:`
 ! in seconds. The database supplies the solver step the hdur clamp needs.
 !
 ! The PDE header fields and the event name are left blank: they exist for
 ! Stage 10's SAC headers, which the in-memory API does not write.
 
-  use constants, only: PI,GRAV,EXTERNAL_SOURCE_TIME_FUNCTION
+  use constants, only: TINYVAL
 
-  use shared_parameters, only: NOISE_TOMOGRAPHY
+  use shared_parameters, only: NOISE_TOMOGRAPHY,USE_EXTERNAL_SOURCE_FILE,USE_RICKER_TIME_FUNCTION
 
   implicit none
 
@@ -351,13 +380,13 @@
   integer, intent(out) :: ierr
 
   ! local parameters
-  double precision :: scale_moment,hdur_use,dt
+  double precision :: hdur_use,dt
 
   src = t_gf_source()
 
-  ! this handle's planet, this handle's topography grid: the globals the
-  ! reused src/shared routines read are per process, so a second open
-  ! database would otherwise be the one they describe
+  ! this handle's coordinate conventions and time step: the globals the
+  ! reused solver routines read are per process, so a second open database
+  ! would otherwise be the one they describe
   call gf_init_shared_params(db,ierr)
   if (ierr /= GF_OK) return
 
@@ -381,12 +410,6 @@
     return
   endif
 
-  if (db%RHOAV <= 0.d0 .or. db%R_PLANET <= 0.d0) then
-    call gf_set_error(ierr,GF_ERR_ARG, &
-      'gf_source_set_cmt: planet constants are unset; open a database first')
-    return
-  endif
-
   src%source_type = GF_SRC_CMT
   src%filename = ''
 
@@ -394,11 +417,15 @@
   src%longitude = lon
   src%depth     = depth_km
 
-  ! get_cmt.f90:397, and then :405/:408
+  ! get_cmt.f90:367-374, and then :405/:408
   hdur_use = hdur
-  if (hdur_use < 5.d0 * dt) hdur_use = 5.d0 * dt
+  if (USE_RICKER_TIME_FUNCTION) then
+    if (hdur_use < TINYVAL) hdur_use = TINYVAL
+  else
+    if (hdur_use < 5.d0 * dt) hdur_use = 5.d0 * dt
+  endif
   if (NOISE_TOMOGRAPHY /= 0) hdur_use = 0.d0
-  if (EXTERNAL_SOURCE_TIME_FUNCTION) hdur_use = 0.d0
+  if (USE_EXTERNAL_SOURCE_FILE) hdur_use = 0.d0
 
   src%hdur = hdur_use
 
@@ -406,12 +433,9 @@
   src%tshift_src = 0.d0
   src%min_tshift_src_original = time_shift
 
-  ! get_cmt.f90:427-428, in get_cmt's own expression from the same module
-  ! variables gf_shared_params set from the database
-  scale_moment = 1.d7 * db%RHOAV * (db%R_PLANET**5) * PI*GRAV*db%RHOAV
-
-  src%moment_tensor(1:6) = moment_dynecm(1:6) / scale_moment
-  src%scale_moment = scale_moment
+  ! get_cmt.f90:429
+  src%moment_tensor(1:6) = moment_dynecm(1:6) * 1.d-7
+  src%scale_moment = 1.d7
 
   ierr = GF_OK
 
@@ -430,25 +454,32 @@
 ! no-stop invariant: get_force stops on three malformed inputs, and each of
 ! them is an error code here.
 !
-!   get_force.f90:218-249  per force_stf, the half-duration check:
-!                            0, 2, 4  hdur = max(f0, 5*DT)
-!                            1        Ricker, hdur = max(f0, TINYVAL)
-!                            3        monochromatic; f0 < TINYVAL *stops*
-!                            other    *stops*
-!                          (the reader writes `5. * DT`, a default-real
-!                           literal that is exactly 5, so 5.d0*dt agrees
-!                           bit for bit)
-!   get_force.f90:260      a second, unconditional hdur = max(hdur, TINYVAL)
-!   get_force.f90:265-273  a (near) zero-length direction vector *stops*
-!   get_force.f90:277-279  NSOURCES == 1 zeroes tshift_src
-!   get_force.f90:289-290  scaleF, and the factor divided by it
+!   get_force.f90:226     USE_RICKER_TIME_FUNCTION overrides the type with 1
+!   get_force.f90:230-271 per force_stf, the half-duration check:
+!                           0, 2, 4  hdur = max(f0, 5*DT)
+!                           1        Ricker, hdur = max(f0, TINYVAL)
+!                           3, 5, 6  monochromatic, Brune, smoothed Brune;
+!                                    f0 < TINYVAL *stops*
+!                           other    *stops*
+!                         (the reader writes `5. * DT`, a default-real
+!                          literal that is exactly 5, so 5.d0*dt agrees
+!                          bit for bit)
+!   get_force.f90:277-283 a second, unconditional hdur = max(hdur, TINYVAL)
+!   get_force.f90:285-296 a (near) zero-length direction vector *stops*
+!   get_force.f90:299-305 NSOURCES == 1 zeroes tshift_src
+!
+! The factor is not rescaled: `factor force source:` is in N in the file
+! and in the solver.
 !
 ! `f0` is the FORCESOLUTION's `f0:` field -- a dominant frequency for a
-! Ricker, a Gaussian width otherwise -- which the reader stores in `hdur`.
-! `factor_newton` is `factor force source:` in Newtons. The direction vector
-! has arbitrary length; gf_force_direction normalises it.
+! Ricker, a Gaussian half duration for types 0 and 2 -- which the reader
+! stores in `hdur`. `lat`, `lon`, `depth_km` as for gf_source_set_cmt.
+! The direction vector has arbitrary length; gf_force_direction
+! normalises it.
 
-  use constants, only: PI,GRAV,TINYVAL
+  use constants, only: TINYVAL
+
+  use shared_parameters, only: USE_RICKER_TIME_FUNCTION
 
   implicit none
 
@@ -460,7 +491,8 @@
   integer, intent(out) :: ierr
 
   ! local parameters
-  double precision :: scaleF,hdur_use,norm,dt
+  double precision :: hdur_use,norm,dt
+  integer :: stf_type
 
   src = t_gf_source()
 
@@ -483,15 +515,13 @@
     return
   endif
 
-  if (db%RHOAV <= 0.d0 .or. db%R_PLANET <= 0.d0) then
-    call gf_set_error(ierr,GF_ERR_ARG, &
-      'gf_source_set_force: planet constants are unset; open a database first')
-    return
-  endif
+  ! get_force.f90:226
+  stf_type = force_stf
+  if (USE_RICKER_TIME_FUNCTION) stf_type = 1
 
-  ! get_force.f90:218-249, with the two stops turned into error codes
+  ! get_force.f90:230-271, with the stops turned into error codes
   hdur_use = f0
-  select case (force_stf)
+  select case (stf_type)
   case (0,2,4)
     ! Gaussian, step, or Meschede Gaussian: a null width means a Dirac,
     ! replaced by a very short function
@@ -506,16 +536,23 @@
         'gf_source_set_force: a monochromatic force (source time function 3) needs a non-zero period')
       return
     endif
+  case (5,6)
+    ! Brune and smoothed Brune: f0 is the rise time
+    if (hdur_use < TINYVAL) then
+      call gf_set_error(ierr,GF_ERR_ARG, &
+        'gf_source_set_force: a Brune force (source time function 5 or 6) needs a non-zero rise time')
+      return
+    endif
   case default
     call gf_set_error(ierr,GF_ERR_ARG, &
-      'gf_source_set_force: unsupported source time function type (force_stf), expected 0 to 4')
+      'gf_source_set_force: unsupported source time function type (force_stf), expected 0 to 6')
     return
   end select
 
-  ! get_force.f90:260
+  ! get_force.f90:277-283
   if (hdur_use < TINYVAL) hdur_use = TINYVAL
 
-  ! get_force.f90:265-273
+  ! get_force.f90:285-296
   norm = sqrt(dir_E**2 + dir_N**2 + dir_Z_UP**2)
   if (norm < TINYVAL) then
     call gf_set_error(ierr,GF_ERR_ARG, &
@@ -532,15 +569,14 @@
 
   src%hdur = hdur_use
 
-  ! get_force.f90:277-279
+  ! get_force.f90:299-305
   src%tshift_src = 0.d0
   src%min_tshift_src_original = time_shift
 
-  src%force_stf = force_stf
+  src%force_stf = stf_type
 
-  ! get_force.f90:289-290
-  scaleF = db%RHOAV * (db%R_PLANET**4) * PI*GRAV*db%RHOAV
-  src%factor_force_source = factor_newton / scaleF
+  ! in N, as the file gives it
+  src%factor_force_source = factor_newton
 
   src%comp_dir_vect_source_E    = dir_E
   src%comp_dir_vect_source_N    = dir_N
@@ -593,6 +629,68 @@
   close(iunit)
 
   end subroutine gf_cmt_event_name
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_check_coord_labels(filename,suppress_utm,ierr)
+
+! refuses geographic coordinates for a mesh that is not in UTM (spec A11)
+!
+! get_cmt and get_force read the number after each ':' and ignore the
+! label, so `latitude: 23.5` and `latorUTM: 23.5` parse the same. When the
+! database was built with SUPPRESS_UTM_PROJECTION the mesh is in plain
+! metres and utm_geo() passes the two numbers through unchanged: a file in
+! degrees would then put the source within a few hundred metres of the
+! origin, without any error. A line labelled latitude or longitude
+! (case-insensitive, before its ':') is taken as a statement that the file
+! is in degrees.
+
+  use constants, only: MAX_STRING_LEN
+
+  implicit none
+
+  character(len=*), intent(in) :: filename
+  logical, intent(in) :: suppress_utm
+  integer, intent(out) :: ierr
+
+  ! local parameters
+  character(len=MAX_STRING_LEN) :: line,label
+  integer :: iin,ios,icolon,i,ic
+
+  ierr = GF_OK
+  if (.not. suppress_utm) return
+
+  open(newunit=iin,file=trim(filename),status='old',action='read',iostat=ios)
+  if (ios /= 0) then
+    call gf_set_error(ierr,GF_ERR_NO_FILE,'could not open the source file: '//trim(filename))
+    return
+  endif
+
+  do
+    read(iin,'(a)',iostat=ios) line
+    if (ios /= 0) exit
+    icolon = index(line,':')
+    if (icolon <= 1) cycle
+    label = adjustl(line(1:icolon-1))
+    ! lower case, ASCII only
+    do i = 1,len_trim(label)
+      ic = iachar(label(i:i))
+      if (ic >= iachar('A') .and. ic <= iachar('Z')) label(i:i) = achar(ic + 32)
+    enddo
+    if (label(1:8) == 'latitude' .or. label(1:9) == 'longitude') then
+      close(iin)
+      call gf_set_error(ierr,GF_ERR_ARG, &
+        'source file gives latitude/longitude but the database mesh is not in UTM ' // &
+        '(SUPPRESS_UTM_PROJECTION = .true.): '//trim(filename))
+      return
+    endif
+  enddo
+
+  close(iin)
+
+  end subroutine gf_check_coord_labels
 
 !
 !-------------------------------------------------------------------------------------------------
@@ -697,24 +795,29 @@
 
 ! the Cartesian unit direction of a force source
 !
-! Transcribed from the solver, which is the authority on this and where the
-! two halves live apart:
+! The Cartesian solver normalises (E,N,Z_UP) (setup_sources_receivers.f90:
+! 1254-1256) and contracts it with nu_source (compute_arrays_source.f90:
+! 187-189), which is the identity with rows E, N, Z for a buried point
+! (locate_point.f90, define_station_rotation_matrix): the force is
+! (E,N,Z_UP)/norm in mesh (x,y,z).
 !
-!   setup_sources_receivers.f90:1585-1596   normalise (E,N,Z_UP), then
+! This routine keeps globe's form,
+!
 !     comp_x = N/norm, comp_y = E/norm, comp_z = Z_UP/norm
-!   compute_arrays_source.f90:172-177       contract with nu:
 !     f = nu(1,:)*comp_x + nu(2,:)*comp_y + nu(3,:)*comp_z
+!
+! with gf_source_nu's rows N, E, Z (N -> y, E -> x, Z -> z), which gives
+! the same vector.
 !
 ! Note the normalisation: FORCESOLUTION gives a direction vector of arbitrary
 ! length and the magnitude lives entirely in factor_force_source, so the
 ! length of the given vector must not leak into the amplitude. The solver
 ! divides it out; so does this.
 !
-! `nu` rows are N, E, Z-up in Cartesian, as gf_source_nu builds them -- the
-! comp_x/comp_y/comp_z ordering above pairs N with row 1 and E with row 2,
-! which is why the solver's local names look transposed against the file's
-! E/N/Z_UP field order. Getting this pairing backwards mirrors the source
-! about the local meridian and is invisible until a forward comparison.
+! `nu` rows are N, E, Z-up in mesh coordinates, as gf_source_nu builds
+! them -- the ordering above pairs N with row 1 and E with row 2. Getting
+! this pairing backwards swaps x and y, mirrors the source about the
+! diagonal and is invisible until a forward comparison.
 
   use constants, only: NDIM,TINYVAL
 
@@ -735,7 +838,7 @@
             + src%comp_dir_vect_source_N**2 &
             + src%comp_dir_vect_source_Z_UP**2)
 
-  ! get_force.f90:272 stops on this; reached only if a caller built a
+  ! get_force stops on this; reached only if a caller built a
   ! t_gf_source by hand, since the reader would have stopped first
   if (norm < TINYVAL) then
     call gf_set_error(ierr,GF_ERR_ARG, &
@@ -775,16 +878,16 @@
   else
     write(iunit,'(a)')       '  type                 = CMTSOLUTION'
   endif
-  write(iunit,'(a,es22.14)') '  latitude             = ',src%latitude
-  write(iunit,'(a,es22.14)') '  longitude            = ',src%longitude
-  write(iunit,'(a,es22.14)') '  depth, km            = ',src%depth
+  write(iunit,'(a,es22.14)') '  latorUTM             = ',src%latitude
+  write(iunit,'(a,es22.14)') '  longorUTM            = ',src%longitude
+  write(iunit,'(a,es22.14)') '  depth (km) or z (m)  = ',src%depth
   write(iunit,'(a,es22.14)') '  tshift_src           = ',src%tshift_src
   write(iunit,'(a,es22.14)') '  origin time shift    = ',src%min_tshift_src_original
 
   if (src%source_type == GF_SRC_FORCE) then
     write(iunit,'(a,i0)')      '  force_stf            = ',src%force_stf
     write(iunit,'(a,es22.14)') '  f0                   = ',src%hdur
-    write(iunit,'(a,es22.14)') '  factor (non-dim)     = ',src%factor_force_source
+    write(iunit,'(a,es22.14)') '  factor, N            = ',src%factor_force_source
     write(iunit,'(a,es22.14)') '  comp dir vect E      = ',src%comp_dir_vect_source_E
     write(iunit,'(a,es22.14)') '  comp dir vect N      = ',src%comp_dir_vect_source_N
     write(iunit,'(a,es22.14)') '  comp dir vect Z_UP   = ',src%comp_dir_vect_source_Z_UP
@@ -792,12 +895,12 @@
     ! the raw triangle half duration; the /1.628 conversion to a Gaussian
     ! width is Stage 5's, so both are printed to keep them distinguishable
     write(iunit,'(a,es22.14)') '  hdur (triangle)      = ',src%hdur
-    write(iunit,'(a,es22.14)') '  Mrr (non-dim)        = ',src%moment_tensor(1)
-    write(iunit,'(a,es22.14)') '  Mtt (non-dim)        = ',src%moment_tensor(2)
-    write(iunit,'(a,es22.14)') '  Mpp (non-dim)        = ',src%moment_tensor(3)
-    write(iunit,'(a,es22.14)') '  Mrt (non-dim)        = ',src%moment_tensor(4)
-    write(iunit,'(a,es22.14)') '  Mrp (non-dim)        = ',src%moment_tensor(5)
-    write(iunit,'(a,es22.14)') '  Mtp (non-dim)        = ',src%moment_tensor(6)
+    write(iunit,'(a,es22.14)') '  Mrr, N.m            = ',src%moment_tensor(1)
+    write(iunit,'(a,es22.14)') '  Mtt, N.m            = ',src%moment_tensor(2)
+    write(iunit,'(a,es22.14)') '  Mpp, N.m            = ',src%moment_tensor(3)
+    write(iunit,'(a,es22.14)') '  Mrt, N.m            = ',src%moment_tensor(4)
+    write(iunit,'(a,es22.14)') '  Mrp, N.m            = ',src%moment_tensor(5)
+    write(iunit,'(a,es22.14)') '  Mtp, N.m            = ',src%moment_tensor(6)
   endif
 
   end subroutine gf_print_source

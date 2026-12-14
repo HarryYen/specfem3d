@@ -277,9 +277,10 @@
 
     !--- coordinate conventions of the source files, from mesh_info.h5 ---
     ! the solver's UTM_PROJECTION_ZONE, SUPPRESS_UTM_PROJECTION and
-    ! USE_SOURCES_RECEIVERS_Z; gf_shared_params sets them before parsing
+    ! USE_SOURCES_RECEIVERS_Z; gf_shared_params sets them before parsing.
+    ! The defaults are the solver's (shared_par.F90).
     integer :: utm_zone = 0
-    logical :: suppress_utm = .false.
+    logical :: suppress_utm = .true.
     logical :: use_z = .false.
 
     !--- mesh extent ---
@@ -385,7 +386,7 @@
 
     ! get_cmt returns the *triangle* half duration; the conversion to a
     ! Gaussian width is hdur/SOURCE_DECAY_MIMIC_TRIANGLE and happens in
-    ! setup_sources_receivers.f90:460, not in the reader. For a force
+    ! setup_sources_receivers.f90:480, not in the reader. For a force
     ! source get_force stores the dominant frequency f0 here instead.
     double precision :: hdur = 0.d0
 

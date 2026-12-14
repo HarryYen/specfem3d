@@ -39,16 +39,22 @@
 !---- gf_source_set_*, and compares. The oracle is the reader; what is being
 !---- checked is the transcription of everything the reader does *after*
 !---- parsing -- the half-duration clamps, the time-shift convention and the
-!---- non-dimensionalisation -- since that is what was copied out.
+!---- dyne-cm to N.m conversion -- since that is what was copied out.
 !----
 !---- Tolerance: 1e-12 relative, not equality. The two routes are separate
 !---- compilation units evaluating the same expressions, and testing.md
 !---- forbids asserting equality of a value a test recomputes: the Intel CI
 !---- has twice failed such checks that no local target reproduces. An
 !---- error here of the size that matters -- a missing clamp, a forgotten
-!---- 1e7, a dropped division -- is a factor, not an ulp.
+!---- 1e-7, a dropped clamp -- is a factor, not an ulp.
 !----
-!---- The second half checks the paths that used to be a `stop`: every one
+!---- Then the Cartesian specifics: the shipped CMTSOLUTION fixture
+!---- (REF_DATA/, from EXAMPLES/applications/homogeneous_halfspace) mapped to
+!---- the mesh frame against hand-computed Mxx..Myz, and the coordinate
+!---- labels of spec A11 (latitude/longitude refused for a mesh that is not
+!---- in UTM, accepted for one that is).
+!----
+!---- The last part checks the paths that used to be a `stop`: every one
 !---- returns an error code, sets a message, and leaves the program running.
 !---- That is the property the whole facade rests on, so it is asserted
 !---- rather than assumed.
@@ -58,47 +64,49 @@
 
   program test_gf_source
 
-  use gf_par, only: t_gfdb,t_gf_source,gf_errmsg,GF_OK,GF_ERR_ARG,GF_SRC_CMT,GF_SRC_FORCE
+  use gf_par, only: t_gfdb,t_gf_source,gf_errmsg,GF_OK,GF_ERR_ARG,GF_ERR_MISMATCH,GF_SRC_CMT,GF_SRC_FORCE
 
   use gf_shared_params, only: gf_init_shared_params
 
   use gf_source, only: gf_read_cmt_source,gf_read_force_source, &
                        gf_source_set_cmt,gf_source_set_force
 
-  use gf_manufactured, only: gf_report,gf_report_true
+  use gf_moment, only: gf_rotate_moment_tensor
 
-  use constants, only: EARTH_R,EARTH_RHOAV
+  use gf_manufactured, only: gf_report,gf_report_true
 
   implicit none
 
-  ! the shipped regional example's own CMTSOLUTION values, so that the
-  ! numbers under test are the ones the project is validated with
-  double precision, parameter :: LAT = -5.8120d0
-  double precision, parameter :: LON = -75.2700d0
-  double precision, parameter :: DEP = 122.6000d0
-  double precision, parameter :: HDUR = 60.0000d0
-  double precision, parameter :: TSHIFT = 29.0000d0
+  ! the shipped homogeneous half-space example's CMTSOLUTION values
+  ! (REF_DATA/CMTSOLUTION): mesh coordinates in m, SUPPRESS_UTM_PROJECTION
+  double precision, parameter :: LAT = 67000.0d0
+  double precision, parameter :: LON = 67000.0d0
+  double precision, parameter :: DEP = 30.0d0
+  double precision, parameter :: HDUR = 5.0d0
+  double precision, parameter :: TSHIFT = 2.5d0
 
-  double precision, parameter :: MRR = -7.590000d27
-  double precision, parameter :: MTT =  7.750000d27
-  double precision, parameter :: MPP = -1.600000d26
-  double precision, parameter :: MRT = -2.503000d28
-  double precision, parameter :: MRP =  4.200000d26
-  double precision, parameter :: MTP = -2.480000d27
+  double precision, parameter :: MRR = -7.600000d27
+  double precision, parameter :: MTT =  7.700000d27
+  double precision, parameter :: MPP = -2.000000d26
+  double precision, parameter :: MRT = -2.500000d28
+  double precision, parameter :: MRP =  4.000000d26
+  double precision, parameter :: MTP = -2.500000d27
 
-  ! the regional database's solver time step
-  double precision, parameter :: DT = 0.1d0
+  ! a solver time step
+  double precision, parameter :: DT = 0.05d0
 
-  ! The source routines take a handle now, not a bare dt: they install
-  ! specfem's per-process globals from it and read the planet constants off
-  ! it. There is no database in a tier-1 test, so the handle is built here
-  ! with the Earth values the shipped examples carry.
-  type(t_gfdb) :: db, db_dt0
+  ! The source routines take a handle: they install the solver's
+  ! per-process globals from it. There is no database in a tier-1 test, so
+  ! the handles are built here: one for a mesh in plain metres (the
+  ! example's SUPPRESS_UTM_PROJECTION = .true.), one for a UTM mesh.
+  type(t_gfdb) :: db, db_utm, db_dt0
 
   double precision, parameter :: TOL = 1.d-12
 
   character(len=*), parameter :: CMTFILE = './OUTPUT_FILES/test_gf_source.CMTSOLUTION'
   character(len=*), parameter :: FORCEFILE = './OUTPUT_FILES/test_gf_source.FORCESOLUTION'
+  character(len=*), parameter :: REF_CMTFILE = './REF_DATA/CMTSOLUTION'
+  character(len=*), parameter :: REF_FORCEFILE = './REF_DATA/FORCESOLUTION'
 
   integer :: nfail
 
@@ -110,16 +118,15 @@
   write(*,*) '******************************'
   write(*,*)
 
-  ! get_cmt reads NUMBER_OF_SIMULTANEOUS_RUNS and NOISE_TOMOGRAPHY, neither
-  ! of which has an initialiser in shared_par.f90, and both routes read
-  ! R_PLANET and RHOAV. A default t_gfdb leaves the Earth defaults standing,
-  ! which is what a tier-1 test wants: no database exists here.
   call init_globals(nfail)
 
   db = t_gfdb()
   db%dt = DT
-  db%R_PLANET = EARTH_R
-  db%RHOAV = EARTH_RHOAV
+  db%utm_zone = 11
+  db%suppress_utm = .true.
+
+  db_utm = db
+  db_utm%suppress_utm = .false.
 
   ! the same handle with an unusable time step, for the refusal below
   db_dt0 = db
@@ -128,6 +135,8 @@
   call test_cmt_agrees(nfail)
   call test_cmt_clamp(nfail)
   call test_force_agrees(nfail)
+  call test_mesh_frame(nfail)
+  call test_labels(nfail)
   call test_refusals(nfail)
 
   write(*,*)
@@ -167,25 +176,27 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine write_cmt(filename,hdur_in,tshift_in)
+  subroutine write_cmt(filename,hdur_in,tshift_in,lat_label,lon_label)
 
-! a 13-line CMTSOLUTION, in the format get_cmt expects
+! a 13-line CMTSOLUTION, in the format get_cmt expects, with the given
+! labels on the two horizontal coordinates
 
   implicit none
 
   character(len=*), intent(in) :: filename
   double precision, intent(in) :: hdur_in,tshift_in
+  character(len=*), intent(in) :: lat_label,lon_label
 
   ! local parameters
   integer, parameter :: IOUT = 91
 
   open(unit=IOUT,file=trim(filename),status='unknown',action='write')
-  write(IOUT,'(a)') 'PDE 1994  6  9  0 33 16.40 -13.8300  -67.5600 637.0 6.9 6.8 NORTHERN BOLIVIA'
+  write(IOUT,'(a)') 'PDE  1999 01 01 00 00 00.00  67000 67000 -25000 4.2 4.2 homog_test'
   write(IOUT,'(a)') 'event name:     test0001'
   write(IOUT,'(a,f12.4)') 'time shift:  ',tshift_in
   write(IOUT,'(a,f12.4)') 'half duration:',hdur_in
-  write(IOUT,'(a,f12.4)') 'latitude:    ',LAT
-  write(IOUT,'(a,f12.4)') 'longitude:   ',LON
+  write(IOUT,'(a,f14.4)') lat_label//':  ',LAT
+  write(IOUT,'(a,f14.4)') lon_label//':  ',LON
   write(IOUT,'(a,f12.4)') 'depth:       ',DEP
   write(IOUT,'(a,es16.6)') 'Mrr:       ',MRR
   write(IOUT,'(a,es16.6)') 'Mtt:       ',MTT
@@ -201,15 +212,16 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine write_force(filename,f0_in,stf_in,factor_in,dE,dN,dZ)
+  subroutine write_force(filename,f0_in,stf_in,factor_in,dE,dN,dZ,lat_label,lon_label)
 
-! an 11-line FORCESOLUTION, in the globe's format (f0, not a half duration)
+! an 11-line FORCESOLUTION, in the format get_force expects
 
   implicit none
 
   character(len=*), intent(in) :: filename
   double precision, intent(in) :: f0_in,factor_in,dE,dN,dZ
   integer, intent(in) :: stf_in
+  character(len=*), intent(in) :: lat_label,lon_label
 
   ! local parameters
   integer, parameter :: IOUT = 92
@@ -217,15 +229,15 @@
   open(unit=IOUT,file=trim(filename),status='unknown',action='write')
   write(IOUT,'(a)') 'FORCE  001'
   write(IOUT,'(a,f12.4)') 'time shift:  ',0.d0
-  write(IOUT,'(a,f12.4)') 'f0:          ',f0_in
-  write(IOUT,'(a,f12.4)') 'latitude:    ',LAT
-  write(IOUT,'(a,f12.4)') 'longitude:   ',LON
+  write(IOUT,'(a,f12.4)') 'hdurorf0:    ',f0_in
+  write(IOUT,'(a,f14.4)') lat_label//':  ',LAT
+  write(IOUT,'(a,f14.4)') lon_label//':  ',LON
   write(IOUT,'(a,f12.4)') 'depth:       ',DEP
   write(IOUT,'(a,i6)')    'source time function:',stf_in
   write(IOUT,'(a,es16.6)') 'factor force source:',factor_in
-  write(IOUT,'(a,f12.4)') 'comp dir vect source E:',dE
-  write(IOUT,'(a,f12.4)') 'comp dir vect source N:',dN
-  write(IOUT,'(a,f12.4)') 'comp dir vect source Z:',dZ
+  write(IOUT,'(a,f12.4)') 'component dir vect source E:',dE
+  write(IOUT,'(a,f12.4)') 'component dir vect source N:',dN
+  write(IOUT,'(a,f12.4)') 'component dir vect source Z_UP:',dZ
   close(IOUT)
 
   end subroutine write_force
@@ -276,7 +288,7 @@
 
   m = (/ MRR,MTT,MPP,MRT,MRP,MTP /)
 
-  call write_cmt(CMTFILE,HDUR,TSHIFT)
+  call write_cmt(CMTFILE,HDUR,TSHIFT,'latorUTM','longorUTM')
 
   call gf_read_cmt_source(db,CMTFILE,sfile,ier)
   call gf_report_true('   get_cmt read the file',ier == GF_OK,nfail)
@@ -297,7 +309,7 @@
                                          sfile%min_tshift_src_original),TOL,nfail)
   call gf_report('   scale_moment',relerr(sval%scale_moment,sfile%scale_moment),TOL,nfail)
 
-  ! the six non-dimensional components, named one by one: the CI log is the
+  ! the six components in N.m, named one by one: the CI log is the
   ! only trace of a run there, and "the moment tensor differs" would not say
   ! which convention slipped
   do iv = 1,6
@@ -319,7 +331,7 @@
 
   subroutine test_cmt_clamp(nfail)
 
-! the half-duration clamp: get_cmt.f90:397 replaces a null half duration by
+! the half-duration clamp: get_cmt.f90:373 replaces a null half duration by
 ! 5*DT, and a values route that forgot it would give a Heaviside where the
 ! solver gives a short error function
 
@@ -336,7 +348,7 @@
 
   m = (/ MRR,MTT,MPP,MRT,MRP,MTP /)
 
-  call write_cmt(CMTFILE,0.d0,TSHIFT)
+  call write_cmt(CMTFILE,0.d0,TSHIFT,'latorUTM','longorUTM')
 
   call gf_read_cmt_source(db,CMTFILE,sfile,ier)
   if (ier /= GF_OK) then
@@ -370,15 +382,15 @@
   ! local parameters
   type(t_gf_source) :: sfile,sval
   integer :: ier,k,istf
-  integer, dimension(4), parameter :: STF_KINDS = (/ 0,1,2,4 /)
-  double precision, parameter :: FACTOR = 1.d15
+  integer, dimension(6), parameter :: STF_KINDS = (/ 0,1,2,4,5,6 /)
+  double precision, parameter :: FACTOR = 1.d10
   double precision, parameter :: DE = 1.d0, DN = 0.5d0, DZ = -2.d0
   double precision :: f0
   character(len=20) :: label
 
   write(*,*) '3. force: values route against get_force, per source time function'
 
-  do k = 1,4
+  do k = 1,size(STF_KINDS)
     istf = STF_KINDS(k)
 
     ! a Ricker reads f0 as a frequency, the others as a width; either way
@@ -386,7 +398,7 @@
     ! Gaussian branches
     f0 = 0.05d0
 
-    call write_force(FORCEFILE,f0,istf,FACTOR,DE,DN,DZ)
+    call write_force(FORCEFILE,f0,istf,FACTOR,DE,DN,DZ,'latorUTM','longorUTM')
 
     call gf_read_force_source(db,FORCEFILE,sfile,ier)
     write(label,'(a,i1,a)') '   stf ',istf,' read      '
@@ -425,6 +437,112 @@
 !-------------------------------------------------------------------------------------------------
 !
 
+  subroutine test_mesh_frame(nfail)
+
+! the shipped CMTSOLUTION, read by get_cmt and mapped to the mesh frame
+!
+! The expected values are written out by hand from the file's dyne-cm
+! numbers with the solver's map (locate_source.F90:366-371): Mzz = Mrr,
+! Mxx = Mpp, Myy = Mtt, Mxz = Mrp, Myz = -Mrt, Mxy = -Mtp, times 1e-7 for
+! N.m. The solver does not print these, so they are stated here, once,
+! independently of gf_moment's code.
+
+  implicit none
+
+  integer, intent(inout) :: nfail
+
+  ! local parameters
+  type(t_gf_source) :: src
+  double precision, dimension(3,3) :: m_cart
+  double precision, parameter :: MXX_NM = -2.0d19
+  double precision, parameter :: MYY_NM =  7.7d20
+  double precision, parameter :: MZZ_NM = -7.6d20
+  double precision, parameter :: MXY_NM =  2.5d20
+  double precision, parameter :: MXZ_NM =  4.0d19
+  double precision, parameter :: MYZ_NM =  2.5d21
+  integer :: ier
+
+  write(*,*) '4. CMT: the shipped CMTSOLUTION in the mesh frame'
+
+  call gf_read_cmt_source(db,REF_CMTFILE,src,ier)
+  call gf_report_true('   get_cmt read REF_DATA/CMTSOLUTION',ier == GF_OK,nfail)
+  if (ier /= GF_OK) return
+
+  call gf_report('   latorUTM   ',relerr(src%latitude,67000.d0),TOL,nfail)
+  call gf_report('   longorUTM  ',relerr(src%longitude,67000.d0),TOL,nfail)
+  call gf_report('   depth, km  ',relerr(src%depth,30.d0),TOL,nfail)
+
+  ! theta and phi are ignored by the Cartesian map
+  call gf_rotate_moment_tensor(1.d0,2.d0,src%moment_tensor,m_cart)
+
+  call gf_report('   Mxx, N.m   ',relerr(m_cart(1,1),MXX_NM),TOL,nfail)
+  call gf_report('   Myy, N.m   ',relerr(m_cart(2,2),MYY_NM),TOL,nfail)
+  call gf_report('   Mzz, N.m   ',relerr(m_cart(3,3),MZZ_NM),TOL,nfail)
+  call gf_report('   Mxy, N.m   ',relerr(m_cart(1,2),MXY_NM),TOL,nfail)
+  call gf_report('   Mxz, N.m   ',relerr(m_cart(1,3),MXZ_NM),TOL,nfail)
+  call gf_report('   Myz, N.m   ',relerr(m_cart(2,3),MYZ_NM),TOL,nfail)
+  call gf_report_true('   symmetric  ',m_cart(2,1) == m_cart(1,2) .and. m_cart(3,1) == m_cart(1,3) &
+                      .and. m_cart(3,2) == m_cart(2,3),nfail)
+
+  ! and the force fixture: factor in N, unscaled
+  call gf_read_force_source(db,REF_FORCEFILE,src,ier)
+  call gf_report_true('   get_force read REF_DATA/FORCESOLUTION',ier == GF_OK,nfail)
+  if (ier /= GF_OK) return
+  call gf_report('   factor, N  ',relerr(src%factor_force_source,1.d10),TOL,nfail)
+  call gf_report('   dir N      ',relerr(src%comp_dir_vect_source_N,-2.d0),TOL,nfail)
+
+  end subroutine test_mesh_frame
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine test_labels(nfail)
+
+! spec A11: `latitude`/`longitude` labels say the file is in degrees, which
+! is refused for a mesh that is not in UTM and accepted for one that is;
+! `latorUTM`/`longorUTM` are accepted for both
+
+  implicit none
+
+  integer, intent(inout) :: nfail
+
+  ! local parameters
+  type(t_gf_source) :: src
+  integer :: ier
+
+  write(*,*) '5. coordinate labels (spec A11)'
+
+  call write_cmt(CMTFILE,HDUR,TSHIFT,'latitude','longitude')
+  call gf_read_cmt_source(db,CMTFILE,src,ier)
+  call gf_report_true('   CMT latitude/longitude, no UTM: refused ',ier == GF_ERR_ARG,nfail)
+  call gf_report_true('   ... with a message                       ', &
+                      index(gf_errmsg,'not in UTM') > 0,nfail)
+
+  call gf_read_cmt_source(db_utm,CMTFILE,src,ier)
+  call gf_report_true('   CMT latitude/longitude, UTM: accepted   ',ier == GF_OK,nfail)
+
+  call write_cmt(CMTFILE,HDUR,TSHIFT,'Latitude','LONGORUTM')
+  call gf_read_cmt_source(db,CMTFILE,src,ier)
+  call gf_report_true('   CMT Latitude (case), no UTM: refused    ',ier == GF_ERR_ARG,nfail)
+
+  call write_cmt(CMTFILE,HDUR,TSHIFT,'latorUTM','longorUTM')
+  call gf_read_cmt_source(db_utm,CMTFILE,src,ier)
+  call gf_report_true('   CMT latorUTM, UTM: accepted             ',ier == GF_OK,nfail)
+
+  call write_force(FORCEFILE,0.5d0,0,1.d10,1.d0,0.d0,0.d0,'latitude','longitude')
+  call gf_read_force_source(db,FORCEFILE,src,ier)
+  call gf_report_true('   force latitude/longitude, no UTM: refused',ier == GF_ERR_ARG,nfail)
+
+  call gf_read_force_source(db_utm,FORCEFILE,src,ier)
+  call gf_report_true('   force latitude/longitude, UTM: accepted ',ier == GF_OK,nfail)
+
+  end subroutine test_labels
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
   subroutine test_refusals(nfail)
 
 ! the paths that are a `stop` in the readers
@@ -443,7 +561,7 @@
   double precision :: nan,inf
   integer :: ier
 
-  write(*,*) '4. refusals: what used to be a stop'
+  write(*,*) '6. refusals: what used to be a stop'
 
   m = (/ MRR,MTT,MPP,MRT,MRP,MTP /)
 
@@ -452,17 +570,21 @@
   nan = transfer(int(z'7FF8000000000000',kind=8),nan)
   inf = transfer(int(z'7FF0000000000000',kind=8),inf)
 
-  ! get_force.f90:248 -- an unsupported source time function type
-  call gf_source_set_force(db,s,LAT,LON,DEP,0.05d0,0.d0,5,1.d15,1.d0,0.d0,0.d0,ier)
-  call gf_report_true('   force_stf = 5 refused         ',ier == GF_ERR_ARG,nfail)
+  ! get_force.f90:270 -- an unsupported source time function type
+  call gf_source_set_force(db,s,LAT,LON,DEP,0.05d0,0.d0,7,1.d10,1.d0,0.d0,0.d0,ier)
+  call gf_report_true('   force_stf = 7 refused         ',ier == GF_ERR_ARG,nfail)
   call gf_report_true('   ... with a message            ',len_trim(gf_errmsg) > 0,nfail)
 
-  ! get_force.f90:240 -- a monochromatic force with no period
-  call gf_source_set_force(db,s,LAT,LON,DEP,0.d0,0.d0,3,1.d15,1.d0,0.d0,0.d0,ier)
+  ! get_force.f90:250 -- a monochromatic force with no period
+  call gf_source_set_force(db,s,LAT,LON,DEP,0.d0,0.d0,3,1.d10,1.d0,0.d0,0.d0,ier)
   call gf_report_true('   monochromatic f0 = 0 refused  ',ier == GF_ERR_ARG,nfail)
 
-  ! get_force.f90:272 -- a direction vector of zero length
-  call gf_source_set_force(db,s,LAT,LON,DEP,0.05d0,0.d0,0,1.d15,0.d0,0.d0,0.d0,ier)
+  ! get_force.f90:261 -- a Brune force with no rise time
+  call gf_source_set_force(db,s,LAT,LON,DEP,0.d0,0.d0,5,1.d10,1.d0,0.d0,0.d0,ier)
+  call gf_report_true('   Brune rise time = 0 refused   ',ier == GF_ERR_ARG,nfail)
+
+  ! get_force.f90:294 -- a direction vector of zero length
+  call gf_source_set_force(db,s,LAT,LON,DEP,0.05d0,0.d0,0,1.d10,0.d0,0.d0,0.d0,ier)
   call gf_report_true('   zero direction vector refused ',ier == GF_ERR_ARG,nfail)
 
   ! not a reader case: the library's own precondition
@@ -481,8 +603,17 @@
   call gf_report_true('   NaN moment component refused  ',ier == GF_ERR_ARG,nfail)
   m(3) = MPP
 
-  call gf_source_set_force(db,s,LAT,nan,DEP,0.05d0,0.d0,0,1.d15,1.d0,0.d0,0.d0,ier)
+  call gf_source_set_force(db,s,LAT,nan,DEP,0.05d0,0.d0,0,1.d10,1.d0,0.d0,0.d0,ier)
   call gf_report_true('   NaN longitude refused (force) ',ier == GF_ERR_ARG,nfail)
+
+  ! not a reader case either: a UTM mesh without a valid zone
+  block
+    type(t_gfdb) :: db_nozone
+    db_nozone = db_utm
+    db_nozone%utm_zone = 0
+    call gf_source_set_cmt(db_nozone,s,LAT,LON,DEP,HDUR,TSHIFT,m,ier)
+    call gf_report_true('   UTM with zone 0 refused       ',ier == GF_ERR_MISMATCH,nfail)
+  end block
 
   ! and the program is still here to say so
   call gf_source_set_cmt(db,s,LAT,LON,DEP,HDUR,TSHIFT,m,ier)

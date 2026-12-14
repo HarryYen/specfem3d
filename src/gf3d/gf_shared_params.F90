@@ -28,34 +28,27 @@
 !----
 !---- The `shared_parameters` bootstrap.
 !----
-!---- src/gf3d/ reuses routines from src/shared/ rather than re-porting
-!---- specfem's coordinate and mesh mathematics. Those routines read
-!---- module state out of `shared_parameters`, which in the solver is
-!---- filled by read_parameter_file() from DATA/Par_file. A standalone
-!---- library has no Par_file, so nothing initialises them.
+!---- src/gf3d/ reuses routines from src/shared/ and src/specfem3D/ rather
+!---- than re-porting them: utm_geo() for the coordinates, get_cmt() and
+!---- get_force() for the source files. Those routines read module state
+!---- out of `shared_parameters`, which in the solver is filled by
+!---- read_parameter_file() from DATA/Par_file. A standalone library has no
+!---- Par_file, so the values they depend on are set here, from the
+!---- database where the database knows them:
 !----
-!---- Most of the affected variables have sane declaration-time defaults.
-!---- Three groups do not, and each of them fails *silently*:
-!----
-!----   * NUMBER_OF_SIMULTANEOUS_RUNS and NOISE_TOMOGRAPHY have no
-!----     initialiser at all (shared_par.f90:161 and :88), so they hold
-!----     whatever the loader left there. get_cmt.f90:79 branches on the
-!----     first and get_cmt.f90:387 zeroes every half duration when the
-!----     second is non-zero.
-!----
-!----   * NX_BATHY / NY_BATHY / RESOLUTION_TOPO_FILE index the topography
-!----     grid inside get_topo_bathy(). Their Earth defaults do not match
-!----     a database written for another planet, or with another topo
-!----     file, and get_topo_bathy() does not range-check: it returns
-!----     plausible-looking garbage.
-!----
-!----   * PATHNAME_TOPO_FILE is compared against PATHNAME_TOPO_FILE_BERKELEY
-!----     inside get_topo_bathy() to pick between the plain bilinear
-!----     interpolation and the Berkeley smoothed branch. Equal, and the
-!----     library silently takes a branch meant for a different grid.
-!----
-!---- Everything here is set from the database, so the library stays
-!---- planet-agnostic instead of being quietly Earth-only.
+!----   * UTM_PROJECTION_ZONE, SUPPRESS_UTM_PROJECTION: utm_geo() returns its
+!----     input unchanged when the projection is suppressed, so a database
+!----     built without UTM and a source file in degrees would silently put
+!----     the source a few hundred metres from the origin.
+!----   * USE_SOURCES_RECEIVERS_Z: whether the third source coordinate is a
+!----     depth in km or z in m.
+!----   * DT: get_force() takes it from the module (get_cmt() as an
+!----     argument) to clamp the half duration to 5*DT.
+!----   * USE_EXTERNAL_SOURCE_FILE, NSTEP_STF, NSOURCES_STF,
+!----     USE_RICKER_TIME_FUNCTION, NOISE_TOMOGRAPHY: each changes what the
+!----     two readers return (an extra line read, a zeroed or clamped half
+!----     duration, an overridden force type). They are set to the values of
+!----     a plain forward run: no external STF, no Ricker override, no noise.
 !----
 
   module gf_shared_params
@@ -76,95 +69,60 @@
 
   subroutine gf_init_shared_params(db,ierr)
 
-! fills the parts of `shared_parameters` that reused src/shared/ routines rely on
+! fills the parts of `shared_parameters` that reused solver routines rely on
 !
-! Called by gf_open() once the database metadata has been read.
+! Called by gf_open() once the database metadata has been read, and again
+! by every source reader, because the module variables are per process and
+! a second open handle may have set them for another database.
+!
+! A blank t_gfdb (dt = 0) is how a test with no database installs the rest
+! of this; DT is then left at its current value.
 
-  use constants, only: PATHNAME_TOPO_FILE_BERKELEY,EARTH_PATHNAME_TOPO_FILE,myrank
+  use constants, only: myrank
 
   use shared_parameters, only: NUMBER_OF_SIMULTANEOUS_RUNS,NOISE_TOMOGRAPHY, &
-                               NX_BATHY,NY_BATHY,RESOLUTION_TOPO_FILE,PATHNAME_TOPO_FILE, &
-                               TOPO_MINIMUM,TOPO_MAXIMUM, &
-                               OUTPUT_FILES,R_PLANET,R_PLANET_KM,R_EARTH,R_EARTH_KM,RHOAV
+                               UTM_PROJECTION_ZONE,SUPPRESS_UTM_PROJECTION,USE_SOURCES_RECEIVERS_Z, &
+                               DT,USE_EXTERNAL_SOURCE_FILE,NSTEP_STF,NSOURCES_STF, &
+                               USE_RICKER_TIME_FUNCTION
 
   implicit none
 
   type(t_gfdb), intent(in) :: db
   integer, intent(out) :: ierr
 
-  !--------------------------------------------------------------------
-  ! Every condition is checked before the first assignment.
-  !
-  ! These are process-wide module variables. A failed gf_open() that had
-  ! already written R_PLANET would leave the process configured for a
-  ! database it then refused -- and the next caller, or a still-open second
-  ! handle, would read the wrong planet. Nothing below the checks can fail.
-  !--------------------------------------------------------------------
-
-  ! get_topo_bathy() indexes ibathy_topo with these and does not range-check
-  if (db%topography) then
-    if (db%NX_BATHY <= 0 .or. db%NY_BATHY <= 0 .or. db%RESOLUTION_TOPO_FILE <= 0.d0) then
+  ! utm_geo() takes any zone when the projection is suppressed, and a zone
+  ! in 1..60 (negative: southern hemisphere) otherwise. Checked before the
+  ! first assignment: these are process-wide, and a refused database must
+  ! not leave them half set.
+  if (.not. db%suppress_utm) then
+    if (db%utm_zone == 0 .or. abs(db%utm_zone) > 60) then
       call gf_set_error(ierr,GF_ERR_MISMATCH, &
-        'database has TOPOGRAPHY set but no usable NX_BATHY/NY_BATHY/RESOLUTION_TOPO_FILE')
+        'database has a UTM projection but no valid UTM_PROJECTION_ZONE')
       return
     endif
-  endif
-
-  ! get_topo_bathy() takes the Berkeley smoothed branch when
-  ! PATHNAME_TOPO_FILE == PATHNAME_TOPO_FILE_BERKELEY. The topography grid
-  ! comes out of mesh_info.h5, never off disk, so any other value will do --
-  ! but it must not be that one.
-  if (EARTH_PATHNAME_TOPO_FILE == PATHNAME_TOPO_FILE_BERKELEY) then
-    call gf_set_error(ierr,GF_ERR_MISMATCH, &
-      'PATHNAME_TOPO_FILE default matches the Berkeley smoothed topography path; ' // &
-      'get_topo_bathy would take the wrong branch')
-    return
-  endif
-
-  ! range used when validating a topography grid read off disk; we never read
-  ! one, but keep the values consistent with the Earth grid in the database
-  if (TOPO_MINIMUM >= TOPO_MAXIMUM) then
-    call gf_set_error(ierr,GF_ERR_MISMATCH,'inconsistent TOPO_MINIMUM/TOPO_MAXIMUM defaults')
-    return
   endif
 
   !--- from here on nothing returns early ------------------------------
 
   ! this is a serial library: there is exactly one process, and it is rank 0
   myrank = 0
-
-  ! get_cmt.f90:79 branches on this; it has no initialiser in shared_par.f90
   NUMBER_OF_SIMULTANEOUS_RUNS = 1
 
-  ! get_cmt.f90:387 zeroes every source half duration when this is non-zero;
-  ! it has no initialiser in shared_par.f90 either
+  ! the coordinate conventions the database was built with
+  UTM_PROJECTION_ZONE = db%utm_zone
+  SUPPRESS_UTM_PROJECTION = db%suppress_utm
+  USE_SOURCES_RECEIVERS_Z = db%use_z
+
+  ! get_force reads DT from the module
+  if (db%dt > 0.d0) DT = db%dt
+
+  ! a plain forward run's source settings. The solver sets NSTEP_STF and
+  ! NSOURCES_STF to 1 when there is no external source file.
   NOISE_TOMOGRAPHY = 0
-
-  ! used by incidental writers in reused routines
-  OUTPUT_FILES = '.'
-
-  ! Planet constants, from the database rather than the Earth defaults. Zero
-  ! means "not set on this handle" and leaves the build's default standing:
-  ! a blank t_gfdb is how a test with no database installs the rest of this
-  ! (tests/gf3d/test_gf_source.f90). gf_open resolves db%RHOAV to the Earth
-  ! default itself, so on an open handle neither guard is ever taken.
-  if (db%R_PLANET > 0.d0) then
-    R_PLANET    = db%R_PLANET
-    R_PLANET_KM = db%R_PLANET / 1000.d0
-    ! several reused routines still read the older R_EARTH names
-    R_EARTH     = db%R_PLANET
-    R_EARTH_KM  = db%R_PLANET / 1000.d0
-  endif
-
-  if (db%RHOAV > 0.d0) RHOAV = db%RHOAV
-
-  if (db%topography) then
-    NX_BATHY = db%NX_BATHY
-    NY_BATHY = db%NY_BATHY
-    RESOLUTION_TOPO_FILE = db%RESOLUTION_TOPO_FILE
-  endif
-
-  PATHNAME_TOPO_FILE = EARTH_PATHNAME_TOPO_FILE
+  USE_EXTERNAL_SOURCE_FILE = .false.
+  USE_RICKER_TIME_FUNCTION = .false.
+  NSTEP_STF = 1
+  NSOURCES_STF = 1
 
   ierr = GF_OK
 

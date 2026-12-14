@@ -149,3 +149,39 @@
   stop 30
 
   end subroutine exit_MPI_without_rank
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine read_external_stf(isource,user_source_time_function,external_stf_filename)
+
+! serial replacement for src/specfem3D/read_external_stf.f90
+!
+! get_cmt and get_force call it only when USE_EXTERNAL_SOURCE_FILE is set,
+! and gf_shared_params always clears that flag: external source time
+! functions are not supported at extraction (the source time function is
+! applied by gf_stf). Like the stubs above this is unreachable from the
+! library's own code paths; it stops rather than return a zero source time
+! function that would look like a valid result.
+
+  use constants, only: MAX_STRING_LEN,CUSTOM_REAL
+
+  use shared_parameters, only: NSTEP_STF,NSOURCES_STF
+
+  implicit none
+
+  integer,intent(in) :: isource
+  real(kind=CUSTOM_REAL), dimension(NSTEP_STF,NSOURCES_STF), intent(inout) :: user_source_time_function
+  character(len=MAX_STRING_LEN),intent(in) :: external_stf_filename
+
+  ! local parameters
+  integer, parameter :: ISTDERR = 0
+
+  write(ISTDERR,*) 'Error: external source time functions are not supported by the Green function library'
+  write(ISTDERR,*) '       source ',isource,', file: ',trim(external_stf_filename), &
+                   ', array size ',size(user_source_time_function)
+
+  stop 30
+
+  end subroutine read_external_stf

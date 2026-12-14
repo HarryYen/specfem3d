@@ -79,6 +79,21 @@ gf3d_KERNEL_SHARED_OBJECTS = \
 	$O/utm_geo.shared.o \
 	$(EMPTY_MACRO)
 
+## Solver objects linked so that gf_source reads source files with the
+## solver's own get_cmt() and get_force(), and so cannot drift from them.
+## specfem3D_par holds modules only (get_cmt.f90's get_solutions_stf uses
+## specfem_par: isource_glob2loc), calendar holds julian_day() for the
+## CMTSOLUTION header. All four are free of MPI and HDF5; the one other
+## procedure they reference, read_external_stf(), is stubbed in
+## gf_mpi_stubs.f90 (external source time functions are not supported at
+## extraction).
+gf3d_KERNEL_SOLVER_OBJECTS = \
+	$O/specfem3D_par.spec_module.o \
+	$O/get_cmt.spec.o \
+	$O/get_force.spec.o \
+	$O/calendar.spec.o \
+	$(EMPTY_MACRO)
+
 ## Overridable, for a compiler that spells it differently. The gf3d objects
 ## are compiled position-independent so that the shared library added later
 ## can reuse them; nothing outside src/gf3d/ links them.
@@ -125,7 +140,7 @@ gf3d_no_hdf5:
 endif
 
 ## builds only the HDF5-free kernels, for the unit test suite in tests/gf3d/
-gf3d_kernels: $(gf3d_KERNEL_OBJECTS) $(gf3d_KERNEL_SHARED_OBJECTS)
+gf3d_kernels: $(gf3d_KERNEL_OBJECTS) $(gf3d_KERNEL_SHARED_OBJECTS) $(gf3d_KERNEL_SOLVER_OBJECTS)
 
 .PHONY: gf3d_kernels
 
