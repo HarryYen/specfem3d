@@ -49,6 +49,11 @@
   ! version of the library and of the on-disk database layout it reads
   character(len=*), parameter :: GF3D_VERSION = '0.1.0'
 
+  ! mesh_info.h5 'flavor' and 'format_version' of the databases this
+  ! library reads (written by the Cartesian solver's green_function_metadata)
+  character(len=*), parameter :: GF_FLAVOR = 'cartesian'
+  integer, parameter :: GF_FORMAT_VERSION = 1
+
   ! number of force components (N,E,Z) and displacement components (x,y,z)
   ! stored per element; mirrors GF_NCOMP_FORCE / GF_NCOMP_DISP in the writer
   integer, parameter :: GF_NCOMP = 3
@@ -72,22 +77,14 @@
 
   ! Containment tolerance on the local coordinates.
   !
-  ! This replicates the solver rather than asking for a mathematically
-  ! containing element, and the value is not arbitrary:
-  ! find_local_coordinates() (locate_point.f90:513-519) clamps each of
-  ! xi/eta/gamma to +-1.10, and locate_point.f90:377 then treats anything
-  ! above 1.099 as "this point probably belongs to a neighbor" and starts
-  ! an adjacency walk. So 1.099 is exactly the solver's own test for "the
-  ! element I have is the element I want", and accepting <= 1.1 instead
-  ! would accept an iterate that merely hit the clamp, i.e. one that failed.
-  !
-  ! The shipped global example needs this: output_solver.txt reports
-  ! gamma = 1.05304706 for its CMTSOLUTION, so the forward run itself used
-  ! an element that does not strictly contain its source. Matching that
-  ! choice matters because the forward source was distributed onto that
-  ! element's GLL points with that basis, and reproducing the forward
-  ! seismogram is what this library is judged on.
-  double precision, parameter :: GF_XI_TOL = 1.099d0
+  ! The Cartesian solver's rule, not globe's 1.099: find_local_coordinates()
+  ! (locate_point.f90:541-549) clamps each of xi/eta/gamma to +-1.01 after
+  ! every Newton update, so 1.01 is the farthest outside an element the
+  ! solver ever places a point, and locate_point_in_mesh() keeps such a
+  ! position when no neighbor gives a smaller distance. Accepting up to the
+  ! same bound means the library accepts every element choice the forward
+  ! run could have made. (Globe: 1.099 against a clamp of 1.10.)
+  double precision, parameter :: GF_XI_TOL = 1.01d0
 
   ! number of candidate elements tried, in centroid-distance order
   integer, parameter :: GF_NCAND = 10
@@ -97,26 +94,21 @@
   ! of a candidate it has just read and would read again on its next call
   integer, parameter :: GF_NCOORD_MIN = GF_NCAND
 
-  ! Tolerance of the 27-anchor consistency guard, non-dimensional.
+  ! Tolerance of the 27-anchor consistency guard, *relative*: the residual
+  ! is compared against GF_ANCHOR_TOL * db%length_scale (spec A10), where
+  ! length_scale is the largest coordinate magnitude of the mesh bbox.
   !
-  ! With USE_GLL = .false. (setup/constants.h:USE_GLL) the mesher applies
-  ! topography and ellipticity to the 27 anchors and re-interpolates the GLL
-  ! points with the tri-quadratic shape functions, so the stored xyz(3,5,5,5)
-  ! *is* a tri-quadratic sampled at GLL points and the anchors must reproduce
-  ! it exactly -- in exact arithmetic.
+  ! The solver builds every GLL point from the NGNOD = 8 or 27 anchors with
+  ! the shape functions (a trilinear map is a special tri-quadratic), so the
+  ! stored xyz(3,5,5,5) *is* a tri-quadratic sampled at GLL points and the
+  ! 27 anchors must reproduce it exactly -- in exact arithmetic.
   !
-  ! In practice the floor is the storage precision, not the arithmetic. The
-  ! solver holds xstore_crust_mantle as real(CUSTOM_REAL) and the writer
-  ! copies it straight through (green_function_metadata.F90:82,119-121), so
-  ! with CUSTOM_REAL = 4 both the anchors and the values they must reproduce
-  ! carry a float32 rounding. Measured over all 82 elements x 125 points of
-  ! the shipped global example the worst residual is 6.2e-8, which is
-  ! float32 epsilon times the O(0.5) magnitude of the coordinates.
-  !
-  ! 1e-6 is therefore a comfortable margin over the float32 floor while still
-  ! failing loudly on the thing this guard exists to catch: a USE_GLL = .true.
-  ! database, where the map is not tri-quadratic at all and the residual is
-  ! 1e-3 to 1e-2.
+  ! The floor is the storage precision: coordinates are in m and stored as
+  ! real(CUSTOM_REAL) = float32, i.e. about 6e-8 relative (0.3 m at UTM
+  ! northings of 5e6 m). Globe's absolute 1e-6 on O(1) coordinates becomes
+  ! a factor 1e-6 on length_scale (5 m at 5e6 m): a comfortable margin over
+  ! that floor, still far below a GLL spacing, so a database whose points
+  ! are not a tri-quadratic map fails loudly.
   double precision, parameter :: GF_ANCHOR_TOL = 1.d-6
 
   !-----------------------------------------------------------------
@@ -151,10 +143,15 @@
     character(len=MAX_LENGTH_STATION_NAME) :: station = ''
     character(len=GF_STATION_ID_LEN) :: id = ''          ! 'NET.STA'
 
-    ! reciprocal source location (the station itself)
+    ! reciprocal source location (the station itself), the three numbers of
+    ! its FORCESOLUTION as given: latorUTM, longorUTM (degrees, or m when
+    ! SUPPRESS_UTM_PROJECTION), depth in km (z in m when USE_SOURCES_RECEIVERS_Z)
     double precision :: latitude  = 0.d0
     double precision :: longitude = 0.d0
-    double precision :: depth     = 0.d0                 ! in m, below the surface
+    double precision :: depth     = 0.d0
+
+    ! where the solver located that force, mesh coordinates in m
+    double precision :: x = 0.d0, y = 0.d0, z = 0.d0
 
     ! source time function used for the reciprocal runs
     double precision :: hdur                = 0.d0
@@ -223,14 +220,21 @@
     integer, dimension(:), allocatable :: xyz_ielem                       ! (xyz_capacity)
     integer(kind=8), dimension(:), allocatable :: xyz_last                ! (xyz_capacity)
     double precision, dimension(:,:,:,:,:), allocatable :: xyz_pool      ! (3,NGLLX,NGLLY,NGLLZ,xyz_capacity)
+
+    ! the per-element free-surface elevation (m) stored next to xyz in the
+    ! same coordinates.h5 (spec 5.3), read with it and kept in the same
+    ! entry: elev_pool(:,:,:,k) belongs to element xyz_ielem(k). Not
+    ! allocated when the database has use_z set (the dataset is zeros).
+    double precision, dimension(:,:,:,:), allocatable :: elev_pool       ! (NGLLX,NGLLY,NGLLZ,xyz_capacity)
   end type t_gf_cache
 
   !-----------------------------------------------------------------
   ! the database handle
   !
   ! Contract: open once, extract many. gf_open() reads all of the
-  ! metadata (a few hundred kB) but none of the bulk arrays; the 58 MB
-  ! ibathy_topo grid is loaded on demand by gf_load_topo().
+  ! metadata (a few hundred kB) but none of the bulk arrays. There is no
+  ! topography grid: depth -> z uses the per-element elevation that is read
+  ! with each element's coordinates (t_gf_cache%elev_pool).
   !
   ! An open handle must not be copied by assignment: the copy would share
   ! its cache, and closing either would leave the other pointing at freed
@@ -241,20 +245,22 @@
     logical :: is_open = .false.
     character(len=MAX_STRING_LEN) :: path = ''
 
+    !--- database identity, from mesh_info.h5 ---
+    character(len=16) :: flavor = ''          ! must be GF_FLAVOR
+    integer :: format_version = 0             ! must be GF_FORMAT_VERSION
+
     !--- simulation parameters, from mesh_info.h5 ---
     double precision :: dt          = 0.d0    ! solver time step, s
     double precision :: t0          = 0.d0    ! time of the first sample, s before origin
-    double precision :: scale_displ = 0.d0    ! non-dimensionalisation of the stored displacement
-    double precision :: R_PLANET    = 0.d0    ! m
+    double precision :: scale_displ = 0.d0    ! 1 in Cartesian (SI units); kept so the
+                                              ! reader's scaling code stays as in globe
+    double precision :: gf_min_period = 0.d0  ! period the database STF was built for, s
     ! Identifies this open, not this database: two handles on the same path
     ! get different ids, and a closed handle has zero. gf_locate uses it to
     ! say which open the live kd-tree was built for, so that closing a
     ! handle that no longer owns the tree does not take it from another.
     integer :: open_id = 0
 
-    double precision :: RHOAV       = 0.d0    ! kg/m^3, resolved at open time
-    logical :: rhoav_stored = .false.         ! .false.: RHOAV above is the build's
-                                              ! Earth default, not the database's
 
     integer :: nstep          = 0             ! solver time steps
     integer :: nt_subsampled  = 0             ! stored time samples = nstep / subsample_step
@@ -264,29 +270,30 @@
 
     integer :: ngllx = 0, nglly = 0, ngllz = 0
 
-    logical :: topography  = .false.
-    logical :: ellipticity = .false.
-    logical :: rotation    = .false.
+    ! informational: what the solver ran with
     logical :: attenuation = .false.
-    logical :: gravity     = .false.
+    logical :: anisotropy  = .false.
+    integer :: ngnod = 0                      ! 8 or 27, the mesh's own
 
-    !--- topography grid (loaded lazily by gf_load_topo) ---
-    integer :: NX_BATHY = 0, NY_BATHY = 0
-    double precision :: RESOLUTION_TOPO_FILE = 0.d0
-    logical :: topo_loaded = .false.
-    integer, dimension(:,:), allocatable :: ibathy_topo     ! (NX_BATHY,NY_BATHY)
+    !--- coordinate conventions of the source files, from mesh_info.h5 ---
+    ! the solver's UTM_PROJECTION_ZONE, SUPPRESS_UTM_PROJECTION and
+    ! USE_SOURCES_RECEIVERS_Z; gf_shared_params sets them before parsing
+    integer :: utm_zone = 0
+    logical :: suppress_utm = .false.
+    logical :: use_z = .false.
 
-    !--- ellipticity splines ---
-    integer :: nspl = 0
-    double precision, dimension(:), allocatable :: rspl
-    double precision, dimension(:), allocatable :: ellipicity_spline
-    double precision, dimension(:), allocatable :: ellipicity_spline2
+    !--- mesh extent ---
+    ! xmin,xmax,ymin,ymax,zmin,zmax of the whole mesh, m (the Morton
+    ! normalisation box), and max(|bbox|), the scale of every relative
+    ! geometric tolerance (GF_ANCHOR_TOL); set by gf_open
+    double precision, dimension(6) :: bbox = 0.d0
+    double precision :: length_scale = 0.d0
 
     !--- element index ---
     integer :: nelem = 0
     integer(kind=8), dimension(:), allocatable :: morton              ! (nelem)
     character(len=GF_MORTON_HEXLEN), dimension(:), allocatable :: morton_hex  ! (nelem)
-    double precision, dimension(:,:), allocatable :: centroid         ! (3,nelem), non-dimensional
+    double precision, dimension(:,:), allocatable :: centroid         ! (3,nelem), m
 
     ! where the element index came from: 'centroids.bin' or 'manifest.csv'
     character(len=16) :: index_source = ''
@@ -318,7 +325,7 @@
     !--- where in it ---
     double precision :: xi = 0.d0, eta = 0.d0, gamma = 0.d0
 
-    !--- the mapped position, non-dimensional Cartesian ---
+    !--- the mapped position, mesh coordinates in m ---
     double precision, dimension(NDIM) :: xyz = 0.d0
 
     !--- the target position, before the element map ---
@@ -334,19 +341,22 @@
     ! the analytic centroid partials need it at exactly this point
     double precision, dimension(NDIM,NDIM,NDIM) :: djinv = 0.d0
 
-    !--- source orientation: rows are N, E, Z-up in Cartesian ---
+    !--- source orientation: rows are N, E, Z-up in mesh x/y/z ---
+    ! a fixed matrix in Cartesian (N -> y, E -> x, Z -> z), see gf_source_nu
     double precision, dimension(NDIM,NDIM) :: nu = 0.d0
 
-    !--- geographic intermediates, kept for reporting and for Stage 8 ---
-    double precision :: theta = 0.d0       ! geocentric colatitude, radians
-    double precision :: phi   = 0.d0       ! longitude, radians
-    double precision :: r_surface = 0.d0   ! surface radius above the source
+    !--- depth -> z intermediates, kept for reporting and for Stage 8 ---
+    ! (unused when the database has use_z set)
+    double precision :: elevation = 0.d0             ! free-surface elevation above the source, m
+    double precision, dimension(2) :: grad_h = 0.d0  ! its gradient dh/dx, dh/dy at the source
+    integer :: niter_depth = 0                       ! depth -> z iterations taken
 
     !--- diagnostics ---
-    ! |mapped - target|, in km: the analogue of the solver's
-    ! "Error in location of the source" (locate_sources.f90:615)
-    double precision :: distance_km = 0.d0
+    ! |mapped - target|, in m: the analogue of the solver's
+    ! "Error in location of the source" (locate_source.F90)
+    double precision :: distance_m = 0.d0
     ! worst 27-anchor reconstruction residual on the accepted element
+    ! (in m; compared against GF_ANCHOR_TOL * db%length_scale)
     double precision :: anchor_err = 0.d0
   end type t_gf_location
 
@@ -355,9 +365,9 @@
   !
   ! Filled by gf_read_force_source() / gf_read_cmt_source(), which wrap
   ! src/specfem3D/get_force.f90 and get_cmt.f90 rather than re-parsing the
-  ! files here. That is deliberate: those readers also apply the
-  ! non-dimensionalisation (scaleF, scaleM), so the scaling comes from the
-  ! solver's own source and cannot drift away from it.
+  ! files here. That is deliberate: those readers also apply the unit
+  ! conversion (dyne-cm -> N.m), so it comes from the solver's own source
+  ! and cannot drift away from it.
   !-----------------------------------------------------------------
 
   integer, parameter :: GF_SRC_FORCE = 1
@@ -367,13 +377,15 @@
     integer :: source_type = 0                     ! GF_SRC_FORCE or GF_SRC_CMT
     character(len=MAX_STRING_LEN) :: filename = ''
 
+    ! as the file gives them: latorUTM, longorUTM (degrees, or m when
+    ! SUPPRESS_UTM_PROJECTION), depth in km (z in m when USE_SOURCES_RECEIVERS_Z)
     double precision :: latitude  = 0.d0
     double precision :: longitude = 0.d0
-    double precision :: depth     = 0.d0           ! km, as the files give it
+    double precision :: depth     = 0.d0
 
     ! get_cmt returns the *triangle* half duration; the conversion to a
     ! Gaussian width is hdur/SOURCE_DECAY_MIMIC_TRIANGLE and happens in
-    ! setup_sources_receivers.f90:777, not in the reader. For a force
+    ! setup_sources_receivers.f90:460, not in the reader. For a force
     ! source get_force stores the dominant frequency f0 here instead.
     double precision :: hdur = 0.d0
 
@@ -386,19 +398,20 @@
 
     !--- force sources ---
     integer :: force_stf = 0
-    double precision :: factor_force_source = 0.d0     ! non-dimensional, /scaleF
+    double precision :: factor_force_source = 0.d0     ! N
     double precision :: comp_dir_vect_source_E    = 0.d0
     double precision :: comp_dir_vect_source_N    = 0.d0
     double precision :: comp_dir_vect_source_Z_UP = 0.d0
 
     !--- moment tensor sources (Stage 4) ---
-    ! spherical (Mrr,Mtt,Mpp,Mrt,Mrp,Mtp), non-dimensional, /scaleM
+    ! (Mrr,Mtt,Mpp,Mrt,Mrp,Mtp) as get_cmt returns them, in N.m
+    ! (get_cmt.f90 multiplies the file's dyne-cm by 1e-7); gf_moment maps
+    ! them to the mesh frame
     double precision, dimension(6) :: moment_tensor = 0.d0
 
-    ! the scaleM get_cmt divided by, so that moment_tensor * scale_moment
-    ! is the CMTSOLUTION's dyne-cm again (Stage 6 returns the moment-tensor
-    ! partials per dyne-cm with it). Recomputed in gf_source with get_cmt's
-    ! own expression from the module variables the database set.
+    ! the factor with which moment_tensor * scale_moment is the
+    ! CMTSOLUTION's dyne-cm again (Stage 6 returns the moment-tensor
+    ! partials per dyne-cm with it): 1e7, the inverse of get_cmt's 1e-7
     double precision :: scale_moment = 0.d0
 
     !--- PDE origin time and event name, from the CMTSOLUTION header (Stage 10) ---
