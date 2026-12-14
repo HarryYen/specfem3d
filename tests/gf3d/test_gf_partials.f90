@@ -73,7 +73,8 @@
 
   program test_gf_partials
 
-  use constants, only: PI,NGLLX,NGLLY,NGLLZ,NGNOD,NDIM,GAUSSALPHA,GAUSSBETA,CUSTOM_REAL
+  use constants, only: PI,NGLLX,NGLLY,NGLLZ,NDIM,GAUSSALPHA,GAUSSBETA,CUSTOM_REAL
+  use gf_par, only: NGNOD => GF_NGNOD
 
   use gf_par, only: t_gf_stf,t_gf_taxis,GF_OK,GF_NCOMP, &
                     GF_SRC_CMT,GF_SRC_FORCE,GF_STF_TRUNC,GF_STF_HEAVI,GF_STF_GAUSS

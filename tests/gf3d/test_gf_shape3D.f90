@@ -66,7 +66,8 @@
 
   use gf_manufactured, only: gf_lcg_seed,gf_rand_range,gf_report,gf_report_true
 
-  use constants, only: NGNOD,NDIM
+  use constants, only: NDIM
+  use gf_par, only: NGNOD => GF_NGNOD
 
   implicit none
 
@@ -235,7 +236,7 @@
     gammax = 0.d0 ; gammay = 0.d0 ; gammaz = 0.d0
 
     call recompute_jacobian(xelm,yelm,zelm,xi,eta,gamma,x,y,z, &
-                            xix,xiy,xiz,etax,etay,etaz,gammax,gammay,gammaz)
+                            xix,xiy,xiz,etax,etay,etaz,gammax,gammay,gammaz,NGNOD)
 
     ! the reference packed the way gf_shape3D_map packs it -- rows
     ! xi/eta/gamma, columns x/y/z -- which is the one thing the fork does
@@ -352,7 +353,7 @@
   integer, dimension(NGNOD) :: iaddx,iaddy,iaddz
   integer :: ia_l
 
-  call hex_nodes(iaddx,iaddy,iaddz)
+  call usual_hex_nodes(NGNOD,iaddx,iaddy,iaddz)
 
   do ia_l = 1,NGNOD
     xiref_out(1,ia_l) = dble(iaddx(ia_l)) - 1.d0

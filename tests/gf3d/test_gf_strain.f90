@@ -81,7 +81,8 @@
 
   use gf_manufactured, only: gf_lcg_seed,gf_rand_range,gf_report,gf_report_true
 
-  use constants, only: NGNOD,NGLLX,NGLLY,NGLLZ,NDIM,GAUSSALPHA,GAUSSBETA,PI
+  use constants, only: NGLLX,NGLLY,NGLLZ,NDIM,GAUSSALPHA,GAUSSBETA,PI
+  use gf_par, only: NGNOD => GF_NGNOD
 
   implicit none
 
@@ -533,7 +534,7 @@
   integer, dimension(NGNOD) :: iaddx,iaddy,iaddz
   integer :: ial
 
-  call hex_nodes(iaddx,iaddy,iaddz)
+  call usual_hex_nodes(NGNOD,iaddx,iaddy,iaddz)
 
   do ial = 1,NGNOD
     xr(1,ial) = dble(iaddx(ial)) - 1.d0

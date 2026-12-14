@@ -53,6 +53,12 @@
   ! stored per element; mirrors GF_NCOMP_FORCE / GF_NCOMP_DISP in the writer
   integer, parameter :: GF_NCOMP = 3
 
+  ! control nodes of the element geometry used by the library: always the
+  ! 27-node (tri-quadratic) element, gathered from the stored GLL points.
+  ! The Cartesian solver's NGNOD is a run-time value (8 or 27, from the
+  ! mesh) in shared_parameters, so the library carries its own constant.
+  integer, parameter :: GF_NGNOD = 27
+
   ! Morton codes are formatted as 16 hexadecimal digits by the writer,
   ! see green_function_morton.F90 -> write(gf_morton_hex(i),'(Z16.16)')
   integer, parameter :: GF_MORTON_HEXLEN = 16

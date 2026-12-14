@@ -31,7 +31,7 @@
 !----
 !---- This is a *fork* of src/shared/recompute_jacobian.f90, not a caller
 !---- of it, for one reason: that routine ends a degenerate element with
-!---- `stop '3D Jacobian undefined'` (recompute_jacobian.f90:261), and a
+!---- `stop '3D Jacobian undefined'` (recompute_jacobian.f90:117), and a
 !---- `stop` inside a shared object that Python has loaded (Stage 9) kills
 !---- the interpreter with no traceback. The whole library returns `ierr`
 !---- instead; this file is where that promise would otherwise break.
@@ -94,13 +94,14 @@
 
 ! tri-quadratic shape functions and their first derivatives at (xi,eta,gamma)
 !
-! Transcribed from recompute_jacobian.f90:67-218. The node ordering is
+! Transcribed from recompute_jacobian_27() in recompute_jacobian.f90. The node ordering is
 ! specfem's 27-anchor convention -- 1-8 corners, 9-20 edge midpoints,
-! 21-26 face centres, 27 the centre -- matching hex_nodes() in
-! src/shared/hex_nodes.f90, so anchors gathered with hex_nodes_anchor_ijk()
+! 21-26 face centres, 27 the centre -- matching usual_hex_nodes() in
+! src/shared/hex_nodes.f90, so anchors gathered with hex_nodes_anchor_ijk_NGLL()
 ! line up with these functions without any reordering.
 
-  use constants, only: NGNOD,NDIM,HALF,ONE,TWO
+  use constants, only: NDIM,HALF,ONE,TWO
+  use gf_par, only: NGNOD => GF_NGNOD
 
   implicit none
 
@@ -284,14 +285,15 @@
 ! so jinv(1,2) is what recompute_jacobian calls `xiy`.
 !
 ! Errors, where the original would have stopped:
-!   GF_ERR_MISMATCH  the build has NGNOD /= 27
+!   GF_ERR_MISMATCH  GF_NGNOD /= 27 (cannot happen; kept from the original)
 !   GF_ERR_GEOMETRY  jacobian <= 0, i.e. a degenerate or inverted element
 ! On either, `xyz` still holds the forward map (it is computed before the
 ! Jacobian is tested and is meaningful even for a degenerate element) while
 ! `jinv` is zeroed, so a caller that ignores ierr gets zeros rather than
 ! plausible garbage.
 
-  use constants, only: NGNOD,NDIM,ZERO
+  use constants, only: NDIM,ZERO
+  use gf_par, only: NGNOD => GF_NGNOD
 
   implicit none
 
@@ -316,7 +318,7 @@
   jacobian = ZERO
 
   ! the shape functions above are the 27-node forms and nothing else;
-  ! recompute_jacobian.f90:65 stops here instead
+  ! recompute_jacobian.f90:60 stops here instead (which accepts 8 or 27)
   if (NGNOD /= 27) then
     call gf_set_error(ierr,GF_ERR_MISMATCH,'elements must have 27 control nodes (NGNOD /= 27)')
     return
@@ -400,7 +402,8 @@
 ! re-derived, so a node reordering there breaks tests/gf3d/test_gf_partials
 ! here instead of silently decoupling the two.
 
-  use constants, only: NGNOD,NDIM,HALF,ONE,TWO
+  use constants, only: NDIM,HALF,ONE,TWO
+  use gf_par, only: NGNOD => GF_NGNOD
 
   implicit none
 
@@ -461,7 +464,8 @@
 ! The first-order part is gf_shape3D_map itself, so the two cannot drift;
 ! on a degenerate element it returns the error and djinv is zero.
 
-  use constants, only: NGNOD,NDIM,ZERO
+  use constants, only: NDIM,ZERO
+  use gf_par, only: NGNOD => GF_NGNOD
 
   implicit none
 
