@@ -401,13 +401,14 @@
   call gf_report('linearity: SUM M_v dp(v) == full  ',abs(val1-val2)/abs(val1),1.d-14,nfail)
 
   !--------------------------------------------------------------------
-  ! 9. the spherical-to-Cartesian moment tensor rotation
+  ! 9. the CMTSOLUTION-to-mesh moment tensor map
   !
   ! Checked against an independent route: M_cart = SUM_ab M_ab e_a (x) e_b
-  ! built from the spherical basis vectors, a matrix construction that
-  ! shares no code with the expanded scalar form in gf_moment. A rotation
-  ! also preserves the trace and the Frobenius norm, so both are asserted --
-  ! a single wrong sign in an off-diagonal breaks the norm.
+  ! built from the basis vectors the Cartesian solver assigns to r, theta,
+  ! phi (up, south, east), a matrix construction that shares no code with
+  ! the component-by-component form in gf_moment. The map is a rotation, so
+  ! it also preserves the trace and the Frobenius norm, and both are
+  ! asserted. theta and phi are drawn at random and must not matter.
   !--------------------------------------------------------------------
 
   call gf_lcg_seed(1414213)
@@ -417,8 +418,7 @@
 
   worst = 0.d0
   do i = 1,20
-    ! avoid the poles, where the spherical basis is degenerate and reduce()
-    ! is what the production path relies on
+    ! arbitrary angles: the Cartesian map ignores them
     xi  = gf_rand_range(0.15d0,PI-0.15d0)
     eta = gf_rand_range(0.d0,2.d0*PI)
 
@@ -431,7 +431,7 @@
       enddo
     enddo
   enddo
-  call gf_report('MT rotation vs basis-vector form  ',worst,1.d-14,nfail)
+  call gf_report('MT map vs basis-vector form       ',worst,1.d-14,nfail)
 
   ! invariants, on the last drawn orientation
   err = abs((m_cart(1,1)+m_cart(2,2)+m_cart(3,3)) - (m_sph(1)+m_sph(2)+m_sph(3)))
@@ -944,10 +944,10 @@
 
 ! M_cart = SUM_ab M_sph(a,b) e_a (x) e_b, from the spherical basis vectors
 !
-! An independent route to the same rotation: this builds the basis vectors
-! and forms outer products, where gf_rotate_moment_tensor writes the
-! expanded scalar form transcribed from locate_sources.f90. They share no
-! code, which is what makes this an oracle.
+! An independent route to the same map: this builds the basis vectors and
+! forms outer products, where gf_rotate_moment_tensor writes the six
+! components transcribed from locate_source.F90. They share no code,
+! which is what makes this an oracle.
 
   implicit none
 
@@ -960,10 +960,11 @@
   double precision, dimension(NDIM,NDIM) :: msm
   integer :: al2,bl,pl,ql
 
-  ! rows: e_r, e_theta, e_phi in Cartesian
-  ev(1,1) = sin(th)*cos(ph) ; ev(1,2) = sin(th)*sin(ph) ; ev(1,3) = cos(th)
-  ev(2,1) = cos(th)*cos(ph) ; ev(2,2) = cos(th)*sin(ph) ; ev(2,3) = -sin(th)
-  ev(3,1) = -sin(ph)        ; ev(3,2) = cos(ph)         ; ev(3,3) = 0.d0
+  ! rows: e_r, e_theta, e_phi in mesh x (east), y (north), z (up): r is
+  ! up, theta south, phi east, at every position (th and ph are not used)
+  ev(1,1) = 0.d0 ; ev(1,2) =  0.d0 ; ev(1,3) = 1.d0
+  ev(2,1) = 0.d0 ; ev(2,2) = -1.d0 ; ev(2,3) = 0.d0
+  ev(3,1) = 1.d0 ; ev(3,2) =  0.d0 ; ev(3,3) = 0.d0
 
   ! (Mrr,Mtt,Mpp,Mrt,Mrp,Mtp) as a symmetric matrix in (r,theta,phi)
   msm(1,1) = ms(1) ; msm(2,2) = ms(2) ; msm(3,3) = ms(3)
