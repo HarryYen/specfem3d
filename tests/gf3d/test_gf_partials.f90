@@ -1212,7 +1212,7 @@
   double precision, dimension(GF_NCOMP,NGLLX,NGLLY,NGLLZ,GF_NW_LOC) :: wloc
   double precision, dimension(GF_NCOMP,NGLLX,NGLLY,NGLLZ,GF_NW_MAX) :: wall
   double precision, dimension(GF_NCOMP*GF_NCOMP*NGLLX*NGLLY*NGLLZ,GF_NW_MAX) :: wr
-  real(kind=CUSTOM_REAL), dimension(GF_NCOMP,GF_NCOMP,NGLLX,NGLLY,NGLLZ,NTW) :: ur
+  real(kind=CUSTOM_REAL), dimension(GF_NCOMP,GF_NCOMP,NGLLX,NGLLY,NGLLZ,NTW), volatile :: ur
   double precision, dimension(GF_NCOMP,GF_NCOMP,NGLLX,NGLLY,NGLLZ,NTW) :: ud
   double precision, dimension(NTW,GF_NCOMP,GF_NW_MAX) :: xk
   double precision, dimension(NGLLX) :: hxi,hpxi,hxi2,hpxi2,hppxi
@@ -1371,6 +1371,8 @@
   ! gf_weights_contract reads the block as stored, float, in 48 lanes; the
   ! reference is the plain sum over the same float values, widened. Every
   ! column and component, so the remainder lanes (1105..1125) count too.
+  ! ur is volatile: ifort -O3 otherwise folds dble(real(u)) back to u, and
+  ! the reference then misses the float rounding (a 3e-8 false failure).
   ur(:,:,:,:,:,:) = real(u(:,:,:,:,:,:),CUSTOM_REAL)
   ud(:,:,:,:,:,:) = dble(ur(:,:,:,:,:,:))
   wall(:,:,:,:,1) = wm(:,:,:,:)
