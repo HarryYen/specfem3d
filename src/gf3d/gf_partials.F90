@@ -35,6 +35,11 @@
 !----
 !----    1..6   Mrr Mtt Mpp Mrt Mrp Mtp    m per dyne-cm
 !----    7..9   lat lon dep                m per degree, per degree, per km
+!----                                       (latorUTM, longorUTM, depth; per m
+!----                                       for the first two when
+!----                                       SUPPRESS_UTM_PROJECTION is set, per m
+!----                                       for the third when
+!----                                       USE_SOURCES_RECEIVERS_Z is set)
 !----   10      tim                        m per second (centroid time shift)
 !----
 !---- `kind` 1 returns the first six, 2 all ten; there is no half-duration

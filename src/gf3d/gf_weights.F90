@@ -230,7 +230,11 @@
 !
 ! W(d, M) being gf_weights_moment and ddw(:,:,:,:,b) the derivative weights
 ! differentiated along reference direction b (gf_strain_ddweights). Units
-! those of dxds: per degree, per degree, per km.
+! those of dxds (gf_source_jacobian): per degree for latorUTM and longorUTM
+! (per m when SUPPRESS_UTM_PROJECTION is set), per km for depth (per m when
+! USE_SOURCES_RECEIVERS_Z is set). In a Cartesian mesh the moment tensor
+! does not rotate with the source, so dM/dtheta and dM/dphi are zero and
+! the last two terms vanish; they are kept so the layout matches globe's.
 
   use constants, only: NGLLX,NGLLY,NGLLZ,NDIM
 
