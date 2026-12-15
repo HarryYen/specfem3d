@@ -1,0 +1,179 @@
+#=====================================================================
+#
+#                          S p e c f e m 3 D
+#                          -----------------
+#
+#     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
+#                              CNRS, France
+#                       and Princeton University, USA
+#                 (there are currently many more authors!)
+#                           (c) October 2017
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+#
+#=====================================================================
+
+#######################################
+##
+## Green function extraction (gf3d), ported from specfem3d_globe src/gf3d.
+##
+## This file holds the HDF5-free kernels only: shape functions,
+## interpolation, strain, moment tensor, source time functions, source
+## parsing, partial derivatives and weights. The database reader, the
+## locator, the seismogram driver, lib/libgf3d.a and bin/xgf3d follow in a
+## later change and extend this file.
+##
+#######################################
+
+## the subset that is free of HDF5, MPI and specfem_par, and therefore
+## builds and links from a plain ./configure. tests/gf3d/ builds exactly
+## this list through the `gf3d_kernels` target below, so that the tests do
+## not have to hard-code object file names.
+##
+## Keeping this list honest is a maintained contract, not a convention:
+## every runner in tests/gf3d/ asserts `nm ./bin/<test> | grep ' U .*mpi_'`
+## comes back empty.
+gf3d_KERNEL_OBJECTS = \
+	$O/gf_par.gf3d.o \
+	$O/gf_shared_params.gf3d.o \
+	$O/gf_mpi_stubs.gf3d.o \
+	$O/gf_dirlist.gf3d_cc.o \
+	$O/gf_shape3D.gf3d.o \
+	$O/gf_geometry.gf3d.o \
+	$O/gf_geo_chain.gf3d.o \
+	$O/gf_interp.gf3d.o \
+	$O/gf_strain.gf3d.o \
+	$O/gf_moment.gf3d.o \
+	$O/gf_stf.gf3d.o \
+	$O/gf_source.gf3d.o \
+	$O/gf_partials.gf3d.o \
+	$O/gf_weights.gf3d.o \
+	$(EMPTY_MACRO)
+
+## Shared objects the kernels call, which are themselves free of HDF5 and
+## MPI. They are listed separately so that the `gf3d_kernels` target can
+## build them for tests/gf3d/, which links the manufactured-solution tests
+## from a plain ./configure with no HDF5.
+##
+## recompute_jacobian.shared.o is present because test_gf_shape3D uses it as
+## the oracle for the shape functions in gf_shape3D.F90; utm_geo.shared.o
+## is the projection gf_geometry and gf_geo_chain go through.
+gf3d_KERNEL_SHARED_OBJECTS = \
+	$O/shared_par.shared_module.o \
+	$O/gll_library.shared.o \
+	$O/lagrange_poly.shared.o \
+	$O/hex_nodes.shared.o \
+	$O/recompute_jacobian.shared.o \
+	$O/utm_geo.shared.o \
+	$(EMPTY_MACRO)
+
+## Solver objects linked so that gf_source reads source files with the
+## solver's own get_cmt() and get_force(), and so cannot drift from them.
+## specfem3D_par holds modules only (get_cmt.f90's get_solutions_stf uses
+## specfem_par: isource_glob2loc), calendar holds julian_day() for the
+## CMTSOLUTION header. All four are free of MPI and HDF5; the one other
+## procedure they reference, read_external_stf(), is stubbed in
+## gf_mpi_stubs.f90 (external source time functions are not supported at
+## extraction).
+gf3d_KERNEL_SOLVER_OBJECTS = \
+	$O/specfem3D_par.spec_module.o \
+	$O/get_cmt.spec.o \
+	$O/get_force.spec.o \
+	$O/calendar.spec.o \
+	$(EMPTY_MACRO)
+
+## Overridable, for a compiler that spells it differently. The gf3d objects
+## are compiled position-independent so that the shared library added later
+## can reuse them; nothing outside src/gf3d/ links them.
+FC_PICFLAG ?= -fPIC
+CC_PICFLAG ?= -fPIC
+
+gf3d_OBJECTS = \
+	$(gf3d_KERNEL_OBJECTS) \
+	$(EMPTY_MACRO)
+
+gf3d_MODULES = \
+	$(FC_MODDIR)/gf_par.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_shared_params.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_shape3d.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_geometry.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_geo_chain.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_interp.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_strain.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_moment.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_stf.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_source.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_partials.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_weights.$(FC_MODEXT) \
+	$(EMPTY_MACRO)
+
+## Nothing is built by default yet: the library and the executable need the
+## database reader, which needs HDF5. Without HDF5 `make gf3d` says so
+## rather than succeeding silently.
+gf3d_TARGETS = \
+	$(EMPTY_MACRO)
+
+ifneq ($(HDF5), yes)
+
+gf3d: gf3d_no_hdf5
+
+gf3d_no_hdf5:
+	@echo ""
+	@echo "skipping gf3d: the Green function extraction library requires HDF5"
+	@echo "  re-run configure with --with-hdf5 to build lib/libgf3d.a and bin/xgf3d"
+	@echo ""
+
+.PHONY: gf3d_no_hdf5
+
+endif
+
+## builds only the HDF5-free kernels, for the unit test suite in tests/gf3d/
+gf3d_kernels: $(gf3d_KERNEL_OBJECTS) $(gf3d_KERNEL_SHARED_OBJECTS) $(gf3d_KERNEL_SOLVER_OBJECTS)
+
+.PHONY: gf3d_kernels
+
+#######################################
+
+## compilation directories
+S := ${S_TOP}/src/gf3d
+$(gf3d_OBJECTS): S = ${S_TOP}/src/gf3d
+
+####
+#### rule for each .o file below
+####
+
+## intra-directory dependencies
+$O/gf_shared_params.gf3d.o: $O/gf_par.gf3d.o
+$O/gf_shape3D.gf3d.o: $O/gf_par.gf3d.o
+$O/gf_geometry.gf3d.o: $O/gf_par.gf3d.o $O/gf_shape3D.gf3d.o $O/gf_interp.gf3d.o
+$O/gf_geo_chain.gf3d.o: $O/gf_par.gf3d.o $O/gf_geometry.gf3d.o
+$O/gf_interp.gf3d.o: $O/gf_par.gf3d.o
+$O/gf_strain.gf3d.o: $O/gf_par.gf3d.o
+$O/gf_moment.gf3d.o: $O/gf_par.gf3d.o $O/gf_strain.gf3d.o
+$O/gf_stf.gf3d.o: $O/gf_par.gf3d.o
+$O/gf_source.gf3d.o: $O/gf_par.gf3d.o $O/gf_shared_params.gf3d.o
+$O/gf_partials.gf3d.o: $O/gf_par.gf3d.o $O/gf_stf.gf3d.o
+$O/gf_weights.gf3d.o: $O/gf_par.gf3d.o $O/gf_moment.gf3d.o
+
+## unique object suffix: every rules.mk writes into the same $O, so the
+## pattern rules of different subdirectories must not collide
+$O/%.gf3d.o: $S/%.f90 $O/shared_par.shared_module.o
+	${FCCOMPILE_CHECK} ${FCFLAGS_f90} $(FC_PICFLAG) -c -o $@ $<
+
+$O/%.gf3d.o: $S/%.F90 $O/shared_par.shared_module.o
+	${FCCOMPILE_CHECK} ${FCFLAGS_f90} $(FC_PICFLAG) -c -o $@ $<
+
+$O/%.gf3d_cc.o: $S/%.c ${SETUP}/config.h
+	${CC} -c $(CPPFLAGS) $(CFLAGS) $(CC_PICFLAG) -o $@ $<
