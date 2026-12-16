@@ -5,6 +5,8 @@ description = "Green function database workflow for SPECFEM3D Cartesian"
 requires-python = ">=3.10"
 dependencies = [
     "h5py",
+    "matplotlib",
     "numpy",
+    "scipy",
     "snakemake",
 ]

@@ -1,183 +1,142 @@
 #!/usr/bin/env python
-"""One overview figure from several gf_compare.py JSON files.
+"""One overview figure and table from several gf_compare.py JSON files.
 
-Each JSON is one case (an example and a source type). The figure has three
-panels -- relative L2 (log scale), amplitude ratio, and cross-correlation
-lag -- with the stations along the horizontal axis, a marker per component,
-and a colour per case, so the whole gate is one picture: a station that is
-wrong stands out in all three, an STF width error stands out in the
-amplitude and spectrum numbers, a timing error in the lag.
+Each JSON is one source. The figure has three panels -- relative L2 (log
+scale), amplitude ratio, and cross-correlation lag -- with the sources along
+the horizontal axis, a colour per station and a marker per component, so the
+whole validation is one picture: an STF width error stands out in the
+amplitude, a timing error in the lag.
 
 Usage
 -----
-  gf_summary.py --json label=case.json [label=case.json ...] [--png out.png]
-                [--table out.md] [--threshold X] [--gate gate.json]
+  gf_summary.py --json case.json [case.json ...] [--png out.png] [--table out.md]
+                [--threshold X] [--gate gate.json] [--location location.json]
 
-`label=` is optional; without it the JSON's own `source_label` is used.
-`--threshold` draws the gate on the figure and reports against it; the
-exit status is 1 only when `--gate` is also given and the worst relative L2
-exceeds the threshold. That split is deliberate: in a workflow the figures
-are produced by one rule and the pass/fail decision by a later one, so a
-failed gate removes only its own gate file and never the figures you need
-to see why it failed.
+`--threshold` draws the limit on the figure and reports against it; the exit
+status is 1 only when `--gate` is also given and a gated component exceeds
+it. That split is deliberate: in a workflow the figures are produced by one
+rule and the pass/fail decision by a later one, so a failed gate removes only
+its own gate file and never the figures needed to see why it failed.
+
+`--location` appends the table of gf_check_location.py to the Markdown file.
 """
 
 import argparse
 import json
 from pathlib import Path
 
-import numpy as np
-
 COMPONENTS = ("N", "E", "Z")
-VECTOR = "vec"                      # the three components together: the gate's measure
-MARKERS = {"N": "o", "E": "s", "Z": "^", VECTOR: "*"}
-SIZES = {"N": 34, "E": 34, "Z": 34, VECTOR: 110}
+MARKERS = {"N": "o", "E": "s", "Z": "^"}
 
 
-def load(spec):
-    if "=" in spec:
-        label, path = spec.split("=", 1)
-    else:
-        label, path = None, spec
-    with open(path) as f:
-        d = json.load(f)
-    if label is None:
-        label = d.get("source_label", Path(path).stem)
-    return label, d
-
-
-def rows_of(label, d):
-    """One row per component, plus one 'vec' row per station -- the three
-    components together, which is what the gate is applied to. A component
-    near a radiation node is small and its own relative error inflated; the
-    vector row is not, and the component rows remain for diagnosis."""
+def load_rows(paths):
+    """One row per source, station and component."""
     rows = []
-    nan = float("nan")
-    for station, r in d["stations"].items():
-        dist = r["plan"].get("distance_deg", nan)
-        for c in COMPONENTS:
-            m = r.get(c, {})
-            if m.get("rel_l2") is None:
-                continue
-            rows.append({
-                "case": label, "station": station, "comp": c, "distance_deg": dist,
-                "rel_l2": m["rel_l2"], "amp_ratio": m["amp_ratio"],
-                "lag_seconds": m["lag_seconds"],
-                "spectrum_ratio_rms_log": m.get("spectrum_ratio_rms_log", nan),
-            })
-        v = r.get("vector", {})
-        if v.get("rel_l2") is not None:
-            rows.append({
-                "case": label, "station": station, "comp": VECTOR, "distance_deg": dist,
-                "rel_l2": v["rel_l2"], "amp_ratio": v["amp_ratio"],
-                "lag_seconds": nan, "spectrum_ratio_rms_log": nan,
-            })
+    for path in paths:
+        with open(path) as f:
+            d = json.load(f)
+        for station, r in d["stations"].items():
+            for c in COMPONENTS:
+                m = r[c]
+                rows.append({"case": d["label"], "station": station, "comp": c,
+                             "distance_km": r["plan"]["distance_km"],
+                             **{k: m[k] for k in ("rel_l2", "amp_ratio", "lag_seconds", "gated")}})
     return rows
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--json", nargs="+", required=True, help="[label=]path.json, one per case")
+    ap.add_argument("--json", nargs="+", required=True, help="gf_compare.py outputs, one per source")
     ap.add_argument("--png", help="the overview figure")
-    ap.add_argument("--threshold", type=float, help="the relative-L2 gate: drawn, and reported against")
-    ap.add_argument("--table", help="also write the numbers as a Markdown table")
-    ap.add_argument("--gate", help="write the pass/fail verdict here and exit 1 on failure")
+    ap.add_argument("--table", help="the numbers as a Markdown table")
+    ap.add_argument("--title", default="", help="for the figure and the table")
+    ap.add_argument("--threshold", type=float, help="the relative-L2 limit: drawn, and reported against")
+    ap.add_argument("--gate", help="write the verdict here and exit 1 on failure")
+    ap.add_argument("--location", help="gf_check_location.py JSON to append to the table")
     args = ap.parse_args()
 
-    cases = [load(s) for s in args.json]
-    rows = [r for label, d in cases for r in rows_of(label, d)]
-    if not rows:
-        raise SystemExit("no station results in the given JSON files")
-
+    rows = load_rows(args.json)
     if args.png:
-        draw(args, cases, rows)
-
+        draw(args, rows)
     if args.table:
-        write_table(args.table, rows)
+        write_table(args, rows)
 
-    # the gate applies to the station vectors; components are reported
-    vec = [r for r in rows if r["comp"] == VECTOR] or rows
-    worst = max(r["rel_l2"] for r in vec)
-    worst_comp = max(r["rel_l2"] for r in rows if r["comp"] != VECTOR) if any(r["comp"] != VECTOR for r in rows) else worst
-    failing = [r for r in vec if args.threshold is not None and r["rel_l2"] > args.threshold]
-    print(f"worst station-vector relative L2: {worst:.3e}  (worst single component {worst_comp:.3e})" +
-          (f"  gate {args.threshold:.1e}: {'FAIL' if failing else 'pass'}" if args.threshold is not None else ""))
+    gated = [r for r in rows if r["gated"]]
+    worst = max(r["rel_l2"] for r in gated)
+    failing = [r for r in gated if args.threshold is not None and r["rel_l2"] > args.threshold]
+    print(f"{args.title}: worst relative L2 {worst:.3e} over {len(gated)} gated components "
+          f"({len(rows) - len(gated)} more below the size limit)")
     for r in failing:
-        print(f"  above the gate: {r['case']} {r['station']}  {r['rel_l2']:.3e}")
+        print(f"  above the limit: {r['case']} {r['station']} {r['comp']}  {r['rel_l2']:.3e}")
 
     if args.gate:
-        verdict = {"threshold": args.threshold, "worst_rel_l2": worst, "pass": not failing,
-                   "failing": [{k: r[k] for k in ("case", "station", "comp", "rel_l2", "amp_ratio", "lag_seconds")}
-                               for r in failing],
-                   "cases": [label for label, _ in cases]}
-        Path(args.gate).parent.mkdir(parents=True, exist_ok=True)
+        verdict = {"threshold": args.threshold, "worst_rel_l2": worst, "gated": len(gated),
+                   "pass": not failing, "failing": failing}
         with open(args.gate, "w") as f:
             json.dump(verdict, f, indent=2)
-        print(f"wrote {args.gate}")
         if failing:
             raise SystemExit(1)
 
 
-def draw(args, cases, rows):
+def draw(args, rows):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
 
-    # stations by distance, cases in the order given
-    stations = sorted({r["station"] for r in rows},
-                      key=lambda s: min(r["distance_deg"] for r in rows if r["station"] == s))
-    labels = [label for label, _ in cases]
-    xpos = {s: i for i, s in enumerate(stations)}
-    colours = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    ncase = len(labels)
-    kinds = tuple(COMPONENTS) + (VECTOR,)
-    width = 0.8 / max(1, ncase * len(kinds))
+    cases = list(dict.fromkeys(r["case"] for r in rows))
+    stations = sorted({r["station"] for r in rows})
+    colours = dict(zip(stations, plt.rcParams["axes.prop_cycle"].by_key()["color"]))
+    n = len(stations) * len(COMPONENTS)
 
-    fig, axes = plt.subplots(3, 1, figsize=(max(7, 1.6 * len(stations) + 4), 9.5), sharex=True)
-    panels = (("rel_l2", "relative L2  ‖gf3d − fwd‖ / ‖fwd‖   (★ = three components together, the gate's measure)", True),
-              ("amp_ratio", "amplitude ratio  ⟨g,f⟩/⟨f,f⟩", False),
-              ("lag_seconds", "cross-correlation lag [s]  (+ = gf3d later)", False))
+    fig, axes = plt.subplots(3, 1, figsize=(max(7, 1.1 * len(cases) + 2), 9), sharex=True)
+    panels = (("rel_l2", "relative L2 misfit", True), ("amp_ratio", "amplitude ratio", False),
+              ("lag_seconds", "cross-correlation lag [s]", False))
     for ax, (key, title, log) in zip(axes, panels):
-        for k, label in enumerate(labels):
-            for j, c in enumerate(kinds):
-                pts = [(xpos[r["station"]] + (k * len(kinds) + j - (ncase * len(kinds) - 1) / 2) * width, r[key])
-                       for r in rows if r["case"] == label and r["comp"] == c and np.isfinite(r[key])]
-                if not pts:
-                    continue
-                xs, ys = zip(*pts)
-                ax.scatter(xs, ys, marker=MARKERS[c], color=colours[k % len(colours)], s=SIZES[c],
-                           edgecolor="k", linewidth=0.4, label=f"{label} {c}" if ax is axes[0] else None)
+        for r in rows:
+            k = stations.index(r["station"]) * len(COMPONENTS) + COMPONENTS.index(r["comp"])
+            x = cases.index(r["case"]) + 0.8 * ((k + 0.5) / n - 0.5)
+            ax.scatter(x, r[key], marker=MARKERS[r["comp"]], s=34, linewidth=0.8, edgecolor=colours[r["station"]],
+                       color=colours[r["station"]] if r["gated"] else "none")
         if log:
             ax.set_yscale("log")
             if args.threshold is not None:
-                ax.axhline(args.threshold, color="r", lw=0.8, ls="--", label=f"gate {args.threshold:.0e}")
-        elif key == "amp_ratio":
-            ax.axhline(1.0, color="0.5", lw=0.6)
+                ax.axhline(args.threshold, color="r", lw=0.8, ls="--")
         else:
-            ax.axhline(0.0, color="0.5", lw=0.6)
+            ax.axhline(1.0 if key == "amp_ratio" else 0.0, color="0.5", lw=0.6)
         ax.set_title(title, fontsize=9, loc="left")
         ax.grid(True, axis="y", alpha=0.3)
-    axes[0].legend(fontsize=7, ncol=max(1, ncase), loc="upper right")
-    axes[-1].set_xticks(range(len(stations)))
-    axes[-1].set_xticklabels([f"{s}\n{min(r['distance_deg'] for r in rows if r['station'] == s):.1f}°"
-                              for s in stations], fontsize=8)
-    fig.suptitle("gf3d against the forward runs", fontsize=11)
-    fig.tight_layout()
-    Path(args.png).parent.mkdir(parents=True, exist_ok=True)
+    handles = [Line2D([], [], ls="", marker="o", color=colours[s], label=s) for s in stations]
+    handles += [Line2D([], [], ls="", marker=MARKERS[c], color="0.4", label=c) for c in COMPONENTS]
+    if any(not r["gated"] for r in rows):
+        handles.append(Line2D([], [], ls="", marker="o", mfc="none", color="0.4", label="too small to gate"))
+    if args.threshold is not None:
+        handles.append(Line2D([], [], color="r", lw=0.8, ls="--", label=f"limit {args.threshold:.0e}"))
+    fig.legend(handles=handles, fontsize=8, ncol=len(handles), loc="lower center")
+    axes[-1].set_xticks(range(len(cases)))
+    axes[-1].set_xticklabels(cases, fontsize=8)
+    fig.suptitle(f"extracted against forward seismograms, {args.title}", fontsize=11)
+    fig.tight_layout(rect=(0, 0.035, 1, 1))
     fig.savefig(args.png, dpi=130)
     plt.close(fig)
-    print(f"wrote {args.png}")
 
 
-def write_table(path, rows):
-    lines = ["| case | station | dist | comp | rel L2 | amp ratio | lag [s] | spec rms ln |",
+def write_table(args, rows):
+    lines = [f"# {args.title}", "", "Extracted seismograms against forward runs (gf_compare.py).", "",
+             "| source | station | distance [km] | component | relative L2 | amplitude ratio | lag [s] | gated |",
              "|---|---|---|---|---|---|---|---|"]
     for r in rows:
-        lines.append(f"| {r['case']} | {r['station']} | {r['distance_deg']:.1f}° | {r['comp']} | "
-                     f"{r['rel_l2']:.2e} | {r['amp_ratio']:.4f} | {r['lag_seconds']:+.3f} | "
-                     f"{r['spectrum_ratio_rms_log']:.2e} |")
-    Path(path).write_text("\n".join(lines) + "\n")
-    print(f"wrote {path}")
+        lines.append(f"| {r['case']} | {r['station']} | {r['distance_km']:.1f} | {r['comp']} | {r['rel_l2']:.2e} | "
+                     f"{r['amp_ratio']:.5f} | {r['lag_seconds']:+.4f} | {'yes' if r['gated'] else 'no'} |")
+    if args.location:
+        with open(args.location) as f:
+            loc = json.load(f)
+        lines += ["", "Source position, xgf3d minus solver (gf_check_location.py).", "",
+                  "| source | x [m] | y [m] | z [m] | xi | eta | gamma |", "|---|---|---|---|---|---|---|"]
+        for label, d in loc.items():
+            lines.append(f"| {label} | {d['dx']:+.4f} | {d['dy']:+.4f} | {d['dz']:+.4f} | "
+                         f"{d['dxi']:+.1e} | {d['deta']:+.1e} | {d['dgamma']:+.1e} |")
+    Path(args.table).write_text("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":
