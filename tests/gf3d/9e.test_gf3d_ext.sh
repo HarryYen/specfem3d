@@ -8,7 +8,7 @@
 # agree with each other.
 #
 # Needs the HDF5 build from 5.configure.hdf5_make.sh and a database, so it
-# skips cleanly on a fresh checkout and in Test 0. Test 19 has HDF5 and runs
+# skips cleanly on a fresh checkout and in Test 0. Test 20c has HDF5 and runs
 # it with GF3D_TEST_STRICT=1, where a skip fails.
 #
 ###################################################

@@ -1086,6 +1086,47 @@ jobs:
         uv run snakemake --cores 4 --config variant=flat NSTEP=200 MPIRUN="mpirun --oversubscribe -np {nproc}"
       shell: bash
 
+  linuxTest_20c:
+    name: Test 20c - gf3d tests w/ HDF5
+    runs-on: ubuntu-latest
+    needs: [compilationChecks]
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install packages
+      env:
+        HDF5: true
+      run: ./.github/scripts/run_install.sh
+      shell: bash
+
+    - name: Install h5dump
+      run: sudo apt-get install -yq --no-install-recommends hdf5-tools
+      shell: bash
+
+    - name: gf3d
+      env:
+        HDF5_INC: /usr/include/hdf5/openmpi
+        HDF5_LIBS: "-L/usr/lib/x86_64-linux-gnu/hdf5/openmpi"
+      run: |
+        ./configure --enable-debug --with-hdf5
+        make -j2 xgf3d
+      shell: bash
+
+    - name: gf3d tests
+      env:
+        HDF5_INC: /usr/include/hdf5/openmpi
+        HDF5_LIBS: "-L/usr/lib/x86_64-linux-gnu/hdf5/openmpi"
+        GF3D_TEST_STRICT: 1
+      run: make tests gf3d
+      shell: bash
+
+    - name: Summary
+      if: always()
+      run: |
+        grep -nE '^test: |\.sh in: |successful compilation|successfully tested|^[[:space:]]*skipped:|GF3D_TEST_STRICT|tests completed' tests/gf3d/results.log || true
+      shell: bash
+
   linuxTest_21:
     name: Test 21 - meshfem3D simple model w/ ADIOS2
     runs-on: ubuntu-latest

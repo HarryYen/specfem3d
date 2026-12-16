@@ -6,7 +6,7 @@
 #
 # Skips cleanly when HDF5 is not available, which is what Test 0, the macOS
 # job and the Intel jobs do: `make tests` runs there after a bare
-# ./configure with no HDF5 installed. Test 19 installs it and runs this tier
+# ./configure with no HDF5 installed. Test 20c installs it and runs this tier
 # for real, with GF3D_TEST_STRICT=1, so a skip there is a failure
 # (tests/gf3d/z.strict_no_skips.sh). See .github/workflows/CI.yml.
 #

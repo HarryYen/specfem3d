@@ -7,7 +7,7 @@
 # The database comes from gfdb_env.bash -- $GF3D_TEST_GFDB, or a synthetic
 # fixture built on the spot. Skips cleanly only when there is no HDF5 build
 # to test, which is what 5.configure.hdf5_make.sh leaves behind in Test 0.
-# Test 19 has HDF5 and runs it with GF3D_TEST_STRICT=1, where a skip fails.
+# Test 20c has HDF5 and runs it with GF3D_TEST_STRICT=1, where a skip fails.
 #
 ###################################################
 

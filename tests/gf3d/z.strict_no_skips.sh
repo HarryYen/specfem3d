@@ -10,7 +10,7 @@
 #
 # Opt-in, because most jobs have no HDF5 and must keep skipping: unset, this
 # only logs the count, so Test 0, the macOS job and the Intel jobs stay
-# green. .github/workflows/CI.yml, Test 19, is the job that sets it.
+# green. .github/workflows/CI.yml, Test 20c, is the job that sets it.
 #
 # One check site rather than a guard per runner, and in a runner rather than
 # a grep in the YAML, so it is reproducible locally and needs no upkeep when
