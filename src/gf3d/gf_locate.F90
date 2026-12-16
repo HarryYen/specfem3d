@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -28,8 +28,8 @@
 !----
 !---- Source location against a Green function database.
 !----
-!---- (lat,lon,depth) -> (element, xi, eta, gamma, inverse Jacobian, nu),
-!---- reproducing what the solver itself does. The pieces live one level
+!---- (latorUTM, longorUTM, depth or z) -> (element, xi, eta, gamma, inverse
+!---- Jacobian, nu), reproducing what the solver itself does. The pieces live one level
 !---- down in gf_geometry.F90 and gf_shape3D.F90; this module supplies the
 !---- database: which elements to try, in what order, and which answer to
 !---- accept.
@@ -69,29 +69,48 @@
 !---- What remains is allocation failure (:203,221,678), which is a stop we
 !---- cannot take away without forking the module.
 !----
-!---- Containment
-!---- -----------
-!---- The first candidate with max(|xi|,|eta|,|gamma|) <= GF_XI_TOL wins.
-!---- See the comment on GF_XI_TOL in gf_par.F90 for why that constant is
-!---- 1.099 and why replicating the solver is the point. If no candidate
-!---- passes, this is a hard error: find_containing_element warns and returns
-!---- xi=eta=gamma=0 at the nearest centroid, which yields a plausible-looking
-!---- and completely wrong seismogram.
+!---- Which element
+!---- -------------
+!---- The one whose mapped position is closest to the target, with the
+!---- solver's preference for a position inside its element when two are
+!---- equally close (find_best_neighbor, locate_point.f90). Not globe's "first
+!---- candidate with max(|xi|,|eta|,|gamma|) <= GF_XI_TOL": the Cartesian
+!---- Newton search clamps at that same 1.01, so every element, however far
+!---- away, would pass that test. A position outside every stored element is
+!---- told by its distance instead: one that is left farther than
+!---- GF_LOC_TOL element sizes from its target is a hard error, not a
+!---- plausible-looking and wrong seismogram at the nearest element's edge.
+!----
+!---- The candidates are tried by nearest centroid. Past the first GF_NCAND
+!---- the search goes on, to GF_NCAND_MAX, only while nothing found is close
+!---- enough: in a layer of thin, wide elements the element that holds a
+!---- point can have many others' centroids nearer than its own.
+!----
+!---- Depth
+!---- -----
+!---- A depth is measured from the free surface above the source, and the
+!---- solver's elevation of that surface is stored per element. Which element
+!---- depends on z, so z = elevation(x,y) - depth is iterated
+!---- (gf_locate_depth); it settles in two or three steps because the
+!---- elevation belongs to (x,y) and hardly changes from one element of a
+!---- column to the next.
 !----
 
   module gf_locate
 
   use gf_par, only: t_gfdb,t_gf_location,gf_set_error,gf_is_finite,MAX_STRING_LEN, &
                     GF_OK,GF_ERR_ARG,GF_ERR_ALLOC,GF_ERR_MISMATCH, &
-                    GF_ERR_NO_ELEMENT,GF_XI_TOL,GF_NCAND,GF_ANCHOR_TOL
+                    GF_ERR_NO_ELEMENT,GF_ERR_GEOMETRY,GF_XI_TOL,GF_NCAND,GF_ANCHOR_TOL
 
-  use gf_database, only: gf_load_topo,gf_topo_elevation
+  ! for the module-scope type below; the procedures re-import what they use
+  use constants, only: NDIM,NGLLX,NGLLY,NGLLZ
 
   use gf_shared_params, only: gf_init_shared_params
 
   use gf_element_io, only: gf_read_element_coords,gf_element_coords
 
-  use gf_geometry, only: gf_geographic_to_Cartesian,gf_source_nu, &
+  use gf_geometry, only: gf_source_xy,gf_source_nu,gf_depth_update, &
+                         gf_elevation_at,gf_elevation_grad_xy, &
                          gf_gather_anchors,gf_find_local_coords
 
   use gf_shape3D, only: gf_shape3D_map,gf_shape3D_map_2nd
@@ -123,9 +142,35 @@
   integer :: tree_owner = 0
   logical :: tree_ready = .false.
 
-  ! representative element size, non-dimensional, from the centroid cloud;
+  ! representative element size, m, from the centroid cloud;
   ! only used to seed the search radius, which grows if it comes up empty
   double precision :: tree_typical_size = 0.d0
+
+  ! how far, in element sizes, a located position may be from its target
+  double precision, parameter :: GF_LOC_TOL = 1.d-3
+
+  ! the most candidates tried when the first GF_NCAND do not hold the point
+  integer, parameter :: GF_NCAND_MAX = 160
+
+  ! the most steps of the depth -> z iteration
+  integer, parameter :: GF_NITER_DEPTH = 8
+
+  !-----------------------------------------------------------------
+  ! the best element found for one mesh position, by gf_locate_xyz
+  !-----------------------------------------------------------------
+
+  type :: t_gf_hit
+    integer :: ielem = 0                                  ! 0: none
+    double precision :: xi = 0.d0,eta = 0.d0,gamma = 0.d0
+    double precision, dimension(NDIM) :: xyz = 0.d0
+    double precision, dimension(NDIM,NDIM) :: jinv = 0.d0
+    double precision :: jacobian = 0.d0
+    double precision :: dist = 0.d0                       ! |mapped - target|, m
+    double precision :: elem_size = 0.d0                  ! 2 * jacobian**(1/3), m
+    logical :: accepted = .false.                         ! dist within GF_LOC_TOL
+    double precision, dimension(NDIM,NGLLX,NGLLY,NGLLZ) :: xyz_elem = 0.d0
+    double precision, dimension(NGLLX,NGLLY,NGLLZ) :: elev_elem = 0.d0
+  end type t_gf_hit
 
   contains
 
@@ -270,7 +315,7 @@
 
   subroutine gf_find_candidates(db,xyz,cand,nfound,ierr)
 
-! the GF_NCAND elements whose centroids are nearest a point, nearest first
+! the GF_NCAND_MAX elements whose centroids are nearest a point, nearest first
 !
 ! Follows the count -> allocate -> get idiom of
 ! src/tomography/postprocess_sensitivity_kernels/create_cross_section.F90:1544.
@@ -288,12 +333,12 @@
 
   type(t_gfdb), intent(in) :: db
   double precision, dimension(3), intent(in) :: xyz
-  integer, dimension(GF_NCAND), intent(out) :: cand
+  integer, dimension(GF_NCAND_MAX), intent(out) :: cand
   integer, intent(out) :: nfound
   integer, intent(out) :: ierr
 
   ! how many times the radius may double before we give up on finding
-  ! GF_NCAND neighbors and work with what we have
+  ! GF_NCAND_MAX neighbors and work with what we have
   integer, parameter :: NGROW = 6
 
   ! local parameters
@@ -309,7 +354,7 @@
   call gf_tree_ensure(db,ierr)
   if (ierr /= GF_OK) return
 
-  nwant = min(GF_NCAND,db%nelem)
+  nwant = min(GF_NCAND_MAX,db%nelem)
 
   ! nearest centroid: gives a length scale without having to guess one
   call kdtree_find_nearest_neighbor(xyz,inear,dist_min)
@@ -354,8 +399,8 @@
     taken(i) = .false.
   enddo
 
-  ! selection sort of the first nwant only: ngot is a few dozen and nwant is
-  ! ten, so this is cheaper than sorting and needs no scratch beyond `taken`
+  ! selection sort of the first nwant only: ngot is a few hundred at most, so
+  ! this needs no more than scratch `taken`
   nfound = 0
   do j = 1,min(nwant,ngot)
     ibest = 0
@@ -385,36 +430,34 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine gf_locate_source(db,lat,lon,depth_km,loc,ierr)
+  subroutine gf_locate_source(db,c1,c2,c3,loc,ierr)
 
-! locates a geographic position in the database
+! locates a source position in the database
 !
-! `db` is intent(inout) because the topography grid is loaded on demand:
-! it is 58 MB and most of gf_open's callers never need it.
+! c1, c2, c3 are the three numbers of a source file, in the conventions of
+! the run that wrote the database: latorUTM and longorUTM (degrees, or m when
+! SUPPRESS_UTM_PROJECTION is set), and the depth in km below the free
+! surface (or z in m when USE_SOURCES_RECEIVERS_Z is set).
 
-  use constants, only: NGNOD,NGLLX,NGLLY,NGLLZ,NDIM,GAUSSALPHA,GAUSSBETA
+  use constants, only: NDIM
+
+  use gf_par, only: NGNOD => GF_NGNOD
 
   implicit none
 
-  type(t_gfdb), intent(inout) :: db
-  double precision, intent(in) :: lat,lon,depth_km
+  type(t_gfdb), intent(in) :: db
+  double precision, intent(in) :: c1,c2,c3
   type(t_gf_location), intent(out) :: loc
   integer, intent(out) :: ierr
 
   ! local parameters
-  double precision, dimension(NDIM) :: xyz_target,xyz
-  double precision, dimension(NDIM,NDIM) :: jinv,nu
+  type(t_gf_hit) :: hit
+  double precision, dimension(NDIM) :: xyz_target,xyz,grad_local
+  double precision, dimension(NDIM,NDIM) :: jinv
   double precision, dimension(NGNOD) :: xelm,yelm,zelm
-  double precision, dimension(NDIM,NGLLX,NGLLY,NGLLZ) :: xyz_elem
-  double precision, dimension(NGLLX) :: xigll,wxgll
-  double precision, dimension(NGLLY) :: yigll,wygll
-  double precision, dimension(NGLLZ) :: zigll,wzgll
-  double precision, dimension(1) :: no_spline
-  integer, dimension(GF_NCAND) :: cand
-  double precision :: theta,phi,r_surface,elevation
-  double precision :: xi,eta,gamma,jacobian
-  double precision :: xi_max,xi_max_best,dist,dist_best,anchor_err,r_km
-  integer :: nfound,icand,ielem,ix0,iy0,iz0,ielem_best
+  double precision, dimension(2) :: grad_h
+  double precision :: elevation,h,jacobian,anchor_err
+  integer :: niter
 
   loc = t_gf_location()
 
@@ -423,71 +466,288 @@
     return
   endif
 
-  ! the geographic chain below calls reused src/shared routines that read
-  ! per-process globals; this handle's must be the ones installed
+  ! utm_geo() below reads per-process globals; this handle's must be the
+  ! ones installed
   call gf_init_shared_params(db,ierr)
   if (ierr /= GF_OK) return
 
-  ! A NaN reaching the kd-tree stops the process (search_kdtree.f90:305), so
+  ! A NaN reaching the kd-tree stops the process (search_kdtree.f90), so
   ! the screen belongs here, where the position first becomes a coordinate,
   ! rather than in every route that leads here.
-  if (.not. (gf_is_finite(lat) .and. gf_is_finite(lon) .and. gf_is_finite(depth_km))) then
+  if (.not. (gf_is_finite(c1) .and. gf_is_finite(c2) .and. gf_is_finite(c3))) then
     call gf_set_error(ierr,GF_ERR_ARG,'gf_locate_source: latitude, longitude or depth is not finite')
     return
   endif
-
-  ! distances are reported in km, on the database's own planet rather than
-  ! through shared_parameters, so this stays planet-agnostic
-  r_km = db%R_PLANET / 1000.d0
-
-  !--- geographic chain -------------------------------------------------
-
-  ! surface elevation; the grid is only read the first time it is wanted
-  elevation = 0.d0
-  if (db%topography) then
-    if (.not. db%topo_loaded) then
-      call gf_load_topo(db,ierr)
-      if (ierr /= GF_OK) return
-    endif
-    call gf_topo_elevation(db,lat,lon,elevation)
+  ! and a latitude utm_geo() has no answer for
+  if (.not. db%suppress_utm .and. (abs(c1) >= 90.d0 .or. abs(c2) > 360.d0)) then
+    call gf_set_error(ierr,GF_ERR_ARG, &
+      'gf_locate_source: not a latitude and longitude in degrees, which this database''s UTM projection needs')
+    return
   endif
 
-  ! the spline arrays only exist when the database has ELLIPTICITY set, so
-  ! the two cases are separate calls rather than one call with a conditional
-  ! actual argument -- an unallocated allocatable cannot be passed at all
-  if (db%ellipticity) then
-    call gf_geographic_to_Cartesian(lat,lon,depth_km,db%ellipticity,elevation, &
-                                    db%nspl,db%rspl,db%ellipicity_spline,db%ellipicity_spline2, &
-                                    db%R_PLANET,xyz_target,theta,phi,r_surface,ierr)
+  !--- the element -------------------------------------------------------
+
+  call gf_source_xy(c1,c2,xyz_target(1),xyz_target(2))
+
+  elevation = 0.d0
+  niter = 0
+  if (db%use_z) then
+    xyz_target(3) = c3
+    call gf_locate_xyz(db,xyz_target,hit,ierr)
   else
-    no_spline(1) = 0.d0
-    call gf_geographic_to_Cartesian(lat,lon,depth_km,db%ellipticity,elevation, &
-                                    0,no_spline,no_spline,no_spline, &
-                                    db%R_PLANET,xyz_target,theta,phi,r_surface,ierr)
+    call gf_locate_depth(db,1000.d0*c3,xyz_target,hit,elevation,niter,ierr)
   endif
   if (ierr /= GF_OK) return
 
-  call gf_source_nu(theta,phi,nu)
+  if (.not. hit%accepted) then
+    call gf_outside_error(db,xyz_target,hit,ierr)
+    return
+  endif
 
-  !--- element search ---------------------------------------------------
+  ! accepted: check the element geometry is the tri-quadratic one this
+  ! whole approach assumes, then fill the result
+  call gf_check_anchors_xyz(hit%xyz_elem,anchor_err,ierr)
+  if (ierr /= GF_OK) return
+
+  if (anchor_err > GF_ANCHOR_TOL*db%length_scale) then
+    call gf_set_error(ierr,GF_ERR_MISMATCH, &
+      'the 27 anchors do not reproduce the stored GLL coordinates of the located element: ' &
+      //trim(gf_ftoa(anchor_err))//' m off')
+    return
+  endif
+
+  loc%ielem = hit%ielem
+  loc%morton_hex = db%morton_hex(hit%ielem)
+  loc%xi = hit%xi
+  loc%eta = hit%eta
+  loc%gamma = hit%gamma
+  loc%xyz(:) = hit%xyz(:)
+  loc%xyz_target(:) = xyz_target(:)
+  loc%jinv(:,:) = hit%jinv(:,:)
+  loc%jacobian = hit%jacobian
+
+  ! the derivative of the inverse Jacobian, once, on the accepted element;
+  ! its first-order part is the map just made, so jinv above and the one
+  ! inside agree bitwise
+  call gf_gather_anchors(hit%xyz_elem,xelm,yelm,zelm)
+  call gf_shape3D_map_2nd(xelm,yelm,zelm,hit%xi,hit%eta,hit%gamma,xyz,jinv,jacobian,loc%djinv,ierr)
+  if (ierr /= GF_OK) return
+
+  call gf_source_nu(loc%nu)
+
+  ! the surface above the source and its slope, which the position partials
+  ! need: at fixed depth the source follows the surface
+  if (.not. db%use_z) then
+    call gf_elevation_at(hit%elev_elem,hit%xi,hit%eta,hit%gamma,h,grad_local)
+    call gf_elevation_grad_xy(grad_local,hit%jinv,grad_h)
+    loc%elevation = elevation
+    loc%grad_h(:) = grad_h(:)
+  endif
+  loc%niter_depth = niter
+
+  loc%distance_m = hit%dist
+  loc%anchor_err = anchor_err
+
+  ierr = GF_OK
+
+  end subroutine gf_locate_source
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_locate_depth(db,depth_m,xyz_target,hit,elevation,niter,ierr)
+
+! the depth -> z iteration: z = elevation(x,y) - depth_m
+!
+! xyz_target(1:2) is given and xyz_target(3) returned. The elevation is read
+! from the element that holds the point, which depends on z, so:
+!
+!   start   z from the elevation at the centre of the shallowest stored
+!           element below which (x,y) lies
+!   repeat  locate (x,y,z); interpolate that element's elevation there;
+!           z = elevation - depth_m; until z moves less than
+!           gf_depth_update's tolerance
+!   finish  locate the last z, so that the position returned satisfies
+!           z = elevation - depth_m and not only to that tolerance
+!
+! A step may land outside every stored element: the starting z can be off by
+! the surface's slope over half an element, and a source close to the edge of
+! the stored volume is then missed although it lies inside. Such a step uses
+! the closest element, whose elevation is still that of nearly the same
+! (x,y), and only the final position has to be inside. The caller tests
+! hit%accepted.
+
+  use constants, only: NDIM
+
+  implicit none
+
+  type(t_gfdb), intent(in) :: db
+  double precision, intent(in) :: depth_m
+  double precision, dimension(NDIM), intent(inout) :: xyz_target
+  type(t_gf_hit), intent(out) :: hit
+  double precision, intent(out) :: elevation
+  integer, intent(out) :: niter
+  integer, intent(out) :: ierr
+
+  ! local parameters
+  double precision, dimension(NDIM) :: grad_local
+  double precision :: z_new
+  logical :: converged
+
+  niter = 0
+
+  call gf_start_elevation(db,xyz_target(1),xyz_target(2),elevation,ierr)
+  if (ierr /= GF_OK) return
+  xyz_target(3) = elevation - depth_m
+
+  converged = .false.
+  do while (niter < GF_NITER_DEPTH .and. .not. converged)
+    niter = niter + 1
+
+    call gf_locate_xyz(db,xyz_target,hit,ierr)
+    if (ierr /= GF_OK) return
+
+    call gf_elevation_at(hit%elev_elem,hit%xi,hit%eta,hit%gamma,elevation,grad_local)
+
+    call gf_depth_update(elevation,depth_m,xyz_target(3),hit%elem_size,z_new,converged,ierr)
+    if (ierr /= GF_OK) return
+    if (converged .and. z_new == xyz_target(3)) return
+    xyz_target(3) = z_new
+  enddo
+
+  if (.not. converged) then
+    ! a point outside the stored volume has no elevation to converge to, so
+    ! that is the more useful thing to say about it
+    if (.not. hit%accepted) then
+      call gf_outside_error(db,xyz_target,hit,ierr)
+    else
+      call gf_set_error(ierr,GF_ERR_GEOMETRY, &
+        'the depth to z iteration did not converge in '//trim(gf_itoa(GF_NITER_DEPTH))//' steps')
+    endif
+    return
+  endif
+
+  call gf_locate_xyz(db,xyz_target,hit,ierr)
+
+  end subroutine gf_locate_depth
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_start_elevation(db,x,y,elevation,ierr)
+
+! a first guess of the surface elevation above (x,y): the stored one at the
+! centre of the shallowest of the elements horizontally nearest to it
+
+  use constants, only: NDIM,NGLLX,NGLLY,NGLLZ
+
+  implicit none
+
+  type(t_gfdb), intent(in) :: db
+  double precision, intent(in) :: x,y
+  double precision, intent(out) :: elevation
+  integer, intent(out) :: ierr
+
+  ! the elements of one column have their centres on one vertical only
+  ! nearly: how much farther than the nearest still counts, in element sizes
+  double precision, parameter :: COLUMN_TOL = 1.d-2
+
+  ! local parameters
+  double precision, dimension(NDIM,NGLLX,NGLLY,NGLLZ) :: xyz_elem
+  double precision, dimension(NGLLX,NGLLY,NGLLZ) :: elev_elem
+  double precision :: d,dmin,cz_max
+  integer :: i,ielem
+
+  elevation = 0.d0
+
+  ! for tree_typical_size
+  call gf_tree_ensure(db,ierr)
+  if (ierr /= GF_OK) return
+
+  dmin = huge(1.d0)
+  do i = 1,db%nelem
+    d = hypot(db%centroid(1,i) - x,db%centroid(2,i) - y)
+    if (d < dmin) dmin = d
+  enddo
+
+  ielem = 0
+  cz_max = -huge(1.d0)
+  do i = 1,db%nelem
+    d = hypot(db%centroid(1,i) - x,db%centroid(2,i) - y)
+    if (d <= dmin + COLUMN_TOL*tree_typical_size .and. db%centroid(3,i) > cz_max) then
+      cz_max = db%centroid(3,i)
+      ielem = i
+    endif
+  enddo
+
+  call gf_element_coords(db,ielem,xyz_elem,elev_elem,ierr)
+  if (ierr /= GF_OK) return
+
+  elevation = elev_elem((NGLLX+1)/2,(NGLLY+1)/2,(NGLLZ+1)/2)
+
+  end subroutine gf_start_elevation
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_locate_xyz(db,xyz_target,hit,ierr)
+
+! the stored element closest to a mesh position, and where in it
+!
+! Closest by the distance between the target and the position the Newton
+! search reaches inside the element; see the module header. hit%accepted
+! says whether that distance is small enough for the point to be in it.
+
+  use constants, only: NGLLX,NGLLY,NGLLZ,NDIM,GAUSSALPHA,GAUSSBETA
+
+  use gf_par, only: NGNOD => GF_NGNOD
+
+  implicit none
+
+  type(t_gfdb), intent(in) :: db
+  double precision, dimension(NDIM), intent(in) :: xyz_target
+  type(t_gf_hit), intent(out) :: hit
+  integer, intent(out) :: ierr
+
+  ! the solver's thresholds, m^2 (find_best_neighbor, locate_point.f90)
+  double precision, parameter :: TOL_POINT_DISTANCE = 1.d-10
+  double precision, parameter :: TOL_RELATIVE_POINT_DISTANCE = 1.d-15
+
+  ! local parameters
+  double precision, dimension(NDIM) :: xyz
+  double precision, dimension(NDIM,NDIM) :: jinv
+  double precision, dimension(NGNOD) :: xelm,yelm,zelm
+  double precision, dimension(NDIM,NGLLX,NGLLY,NGLLZ) :: xyz_elem
+  double precision, dimension(NGLLX,NGLLY,NGLLZ) :: elev_elem
+  double precision, dimension(NGLLX) :: xigll,wxgll
+  double precision, dimension(NGLLY) :: yigll,wygll
+  double precision, dimension(NGLLZ) :: zigll,wzgll
+  integer, dimension(GF_NCAND_MAX) :: cand
+  double precision :: xi,eta,gamma,jacobian,d_sq,d_sq_best
+  integer :: nfound,icand,ielem,ix0,iy0,iz0
+  logical :: inside,inside_best,better
 
   call gf_find_candidates(db,xyz_target,cand,nfound,ierr)
   if (ierr /= GF_OK) return
 
   ! GLL abscissae for the initial guess; GAUSSALPHA/GAUSSBETA are 0, i.e.
-  ! plain Gauss-Lobatto-Legendre, matching define_derivation_matrices.f90:60
+  ! plain Gauss-Lobatto-Legendre, as in the solver
   call zwgljd(xigll,wxgll,NGLLX,GAUSSALPHA,GAUSSBETA)
   call zwgljd(yigll,wygll,NGLLY,GAUSSALPHA,GAUSSBETA)
   call zwgljd(zigll,wzgll,NGLLZ,GAUSSALPHA,GAUSSBETA)
 
-  xi_max_best = huge(1.d0)
-  dist_best = huge(1.d0)
-  ielem_best = 0
+  d_sq_best = huge(1.d0)
+  inside_best = .false.
 
   do icand = 1,nfound
+    if (icand > GF_NCAND .and. hit%accepted) exit
+
     ielem = cand(icand)
 
-    call gf_element_coords(db,ielem,xyz_elem,ierr)
+    call gf_element_coords(db,ielem,xyz_elem,elev_elem,ierr)
     if (ierr /= GF_OK) return
 
     call gf_gather_anchors(xyz_elem,xelm,yelm,zelm)
@@ -496,80 +756,87 @@
 
     call gf_find_local_coords(xelm,yelm,zelm,xigll,yigll,zigll,xyz_target, &
                               ix0,iy0,iz0,xi,eta,gamma,xyz,jinv,jacobian,ierr)
-    if (ierr /= GF_OK) then
-      ! a degenerate element is a property of that element, not of the
-      ! request: try the next candidate rather than failing the whole locate
-      cycle
+    ! a degenerate element is a property of that element, not of the
+    ! request: try the next candidate rather than failing the whole locate
+    if (ierr /= GF_OK) cycle
+
+    inside = (abs(xi) <= 1.d0 .and. abs(eta) <= 1.d0 .and. abs(gamma) <= 1.d0)
+    d_sq = (xyz(1)-xyz_target(1))**2 + (xyz(2)-xyz_target(2))**2 + (xyz(3)-xyz_target(3))**2
+
+    ! the solver's choice between two elements
+    better = (d_sq < TOL_POINT_DISTANCE .and. inside .and. .not. inside_best)
+    if (d_sq < d_sq_best) then
+      better = .true.
+      if (abs(d_sq - d_sq_best) < TOL_RELATIVE_POINT_DISTANCE .and. .not. inside .and. inside_best) better = .false.
     endif
+    if (.not. better) cycle
 
-    xi_max = max(abs(xi),abs(eta),abs(gamma))
-    dist = sqrt((xyz(1)-xyz_target(1))**2 + (xyz(2)-xyz_target(2))**2 + (xyz(3)-xyz_target(3))**2)
+    d_sq_best = d_sq
+    inside_best = inside
 
-    ! remembers the best near-miss, so a failure can say how close it got
-    if (xi_max < xi_max_best) then
-      xi_max_best = xi_max
-      dist_best = dist
-      ielem_best = ielem
-    endif
+    hit%ielem = ielem
+    hit%xi = xi
+    hit%eta = eta
+    hit%gamma = gamma
+    hit%xyz(:) = xyz(:)
+    hit%jinv(:,:) = jinv(:,:)
+    hit%jacobian = jacobian
+    hit%dist = sqrt(d_sq)
+    hit%elem_size = 2.d0 * abs(jacobian)**(1.d0/3.d0)
+    hit%accepted = (hit%dist <= GF_LOC_TOL*hit%elem_size)
+    hit%xyz_elem(:,:,:,:) = xyz_elem(:,:,:,:)
+    hit%elev_elem(:,:,:) = elev_elem(:,:,:)
 
-    if (xi_max <= GF_XI_TOL) then
-      ! accepted: check the element geometry is the tri-quadratic one this
-      ! whole approach assumes, then fill the result
-      call gf_check_anchors_xyz(xyz_elem,anchor_err,ierr)
-      if (ierr /= GF_OK) return
-
-      if (anchor_err > GF_ANCHOR_TOL) then
-        call gf_set_error(ierr,GF_ERR_MISMATCH, &
-          'the 27 anchors do not reproduce the stored GLL coordinates of the located element; ' &
-          //'this database was probably written from a USE_GLL = .true. mesh')
-        return
-      endif
-
-      loc%ielem = ielem
-      loc%morton_hex = db%morton_hex(ielem)
-      loc%xi = xi
-      loc%eta = eta
-      loc%gamma = gamma
-      loc%xyz(:) = xyz(:)
-      loc%xyz_target(:) = xyz_target(:)
-      loc%jinv(:,:) = jinv(:,:)
-      loc%jacobian = jacobian
-
-      ! the derivative of the inverse Jacobian, once, on the accepted
-      ! element (Stage 8); its first-order part is the map just made, so
-      ! jinv above and the one inside agree bitwise
-      call gf_shape3D_map_2nd(xelm,yelm,zelm,xi,eta,gamma,xyz,jinv,jacobian,loc%djinv,ierr)
-      if (ierr /= GF_OK) return
-      loc%nu(:,:) = nu(:,:)
-      loc%theta = theta
-      loc%phi = phi
-      loc%r_surface = r_surface
-      loc%distance_km = dist * r_km
-      loc%anchor_err = anchor_err
-
-      ierr = GF_OK
-      return
-    endif
+    ! strictly inside and on the target: no other element can hold it
+    if (d_sq < TOL_POINT_DISTANCE .and. &
+        abs(xi) < 1.d0 .and. abs(eta) < 1.d0 .and. abs(gamma) < 1.d0) exit
   enddo
 
-  !--- nothing accepted -------------------------------------------------
-  !
-  ! Deliberately an error. find_containing_element (gf_cross_validate.py:189)
-  ! warns and returns the nearest centroid with xi=eta=gamma=0, which
-  ! produces a seismogram that looks entirely reasonable and is wrong.
-
-  if (ielem_best > 0) then
-    call gf_set_error(ierr,GF_ERR_NO_ELEMENT, &
-      'no database element contains this position: the best of ' &
-      //trim(gf_itoa(nfound))//' candidates reached max|xi,eta,gamma| = ' &
-      //trim(gf_ftoa(xi_max_best))//' at a distance of '//trim(gf_ftoa(dist_best*r_km)) &
-      //' km, against a tolerance of '//trim(gf_ftoa(GF_XI_TOL)))
-  else
+  if (hit%ielem == 0) then
     call gf_set_error(ierr,GF_ERR_NO_ELEMENT, &
       'no database element could be evaluated at this position')
+    return
   endif
 
-  end subroutine gf_locate_source
+  ierr = GF_OK
+
+  end subroutine gf_locate_xyz
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_outside_error(db,xyz_target,hit,ierr)
+
+! the error for a position that no stored element holds
+
+  use constants, only: NDIM
+
+  implicit none
+
+  type(t_gfdb), intent(in) :: db
+  double precision, dimension(NDIM), intent(in) :: xyz_target
+  type(t_gf_hit), intent(in) :: hit
+  integer, intent(out) :: ierr
+
+  ! local parameters
+  double precision :: d,dmin
+  integer :: i
+
+  dmin = huge(1.d0)
+  do i = 1,db%nelem
+    d = sqrt((db%centroid(1,i) - xyz_target(1))**2 + (db%centroid(2,i) - xyz_target(2))**2 &
+             + (db%centroid(3,i) - xyz_target(3))**2)
+    if (d < dmin) dmin = d
+  enddo
+
+  call gf_set_error(ierr,GF_ERR_NO_ELEMENT, &
+    'source outside the stored elements: x, y, z = '//trim(gf_ftoa(xyz_target(1)))//', ' &
+    //trim(gf_ftoa(xyz_target(2)))//', '//trim(gf_ftoa(xyz_target(3)))//' m is ' &
+    //trim(gf_ftoa(hit%dist))//' m from the closest element, ' &
+    //trim(gf_ftoa(dmin))//' m from the nearest element centre')
+
+  end subroutine gf_outside_error
 
 !
 !-------------------------------------------------------------------------------------------------
@@ -577,12 +844,11 @@
 
   subroutine gf_initial_guess(xyz_elem,xyz_target,ix0,iy0,iz0)
 
-! nearest interior GLL point of an element, as the Newton starting point
+! nearest GLL point of an element, as the Newton starting point
 !
-! locate_point.f90:310-330 does the same scan, over ibool; the stored
-! element array makes the indirection unnecessary. Interior points only
-! (2..NGLL-1), as there: starting on a face would put the first iterate on
-! the clamp boundary.
+! The solver does the same scan over ibool (locate_point.f90); the stored
+! element array makes the indirection unnecessary. All points, the faces
+! included, as the Cartesian solver does (globe: interior points only).
 
   use constants, only: NGLLX,NGLLY,NGLLZ,NDIM
 
@@ -601,9 +867,9 @@
   iz0 = (NGLLZ+1)/2
   d_min_sq = huge(1.d0)
 
-  do k = 2,NGLLZ-1
-    do j = 2,NGLLY-1
-      do i = 2,NGLLX-1
+  do k = 1,NGLLZ
+    do j = 1,NGLLY
+      do i = 1,NGLLX
         dx = xyz_target(1) - xyz_elem(1,i,j,k)
         dy = xyz_target(2) - xyz_elem(2,i,j,k)
         dz = xyz_target(3) - xyz_elem(3,i,j,k)
@@ -628,13 +894,11 @@
 
 ! reconstructs every stored GLL coordinate of an element from its 27 anchors
 !
-! This is the guard on the plan's central geometric premise. With
-! USE_GLL = .false. the mesher applies topography and ellipticity to the 27
-! anchors and re-interpolates the GLL points with the tri-quadratic shape
-! functions, so the stored xyz *is* a tri-quadratic sampled at GLL points and
-! the anchors must reproduce it. If they do not, the database came from a
-! USE_GLL = .true. mesh and the whole anchor route -- the coordinate map, the
-! Jacobian, the strain -- is invalid.
+! This is the guard on the library's central geometric premise. The mesh
+! builds its GLL points from 8 or 27 control nodes with the shape functions,
+! so the stored xyz *is* a tri-quadratic sampled at GLL points and the 27
+! anchors must reproduce it. If they do not, the whole anchor route -- the
+! coordinate map, the Jacobian, the strain -- is invalid.
 !
 ! It reads the coordinates directly, not through the handle's coordinate
 ! store: gf_check_anchors_all visits every element once, which would only
@@ -642,7 +906,8 @@
 !
 ! The floor is float32 storage, not arithmetic: see GF_ANCHOR_TOL in
 ! gf_par.F90. `max_err` is returned rather than compared here so that
-! callers can report the measured value; the shipped examples sit at ~6e-8.
+! callers can report the measured value, in m; they compare it against
+! GF_ANCHOR_TOL * db%length_scale.
 
   use constants, only: NGLLX,NGLLY,NGLLZ,NDIM
 
@@ -676,7 +941,9 @@
 ! gf_locate_source has the accepted element's coordinates in hand; reading
 ! them again only to check them would open the same file twice per locate.
 
-  use constants, only: NGNOD,NGLLX,NGLLY,NGLLZ,NDIM,GAUSSALPHA,GAUSSBETA
+  use constants, only: NGLLX,NGLLY,NGLLZ,NDIM,GAUSSALPHA,GAUSSBETA
+
+  use gf_par, only: NGNOD => GF_NGNOD
 
   implicit none
 
@@ -776,8 +1043,8 @@
 ! The layout follows gf_print_info: 'key = value', one per line, es22.14 for
 ! doubles, so the output can be diffed against the solver's own
 ! OUTPUT_FILES/output_solver.txt -- which is the only oracle this step has.
-! Note the solver prints its position through sngl(), so a comparison there
-! is bounded by float32 (~3e-8 at these magnitudes), not by our precision.
+! `lat`, `lon` and `depth_km` are the source file's three numbers, whatever
+! they mean in this database (gf_locate_source).
 
   implicit none
 
@@ -793,7 +1060,11 @@
   write(iunit,'(a,a)')       '  database             = ',trim(db%path)
   write(iunit,'(a,es22.14)') '  latitude             = ',lat
   write(iunit,'(a,es22.14)') '  longitude            = ',lon
-  write(iunit,'(a,es22.14)') '  depth, km            = ',depth_km
+  if (db%use_z) then
+    write(iunit,'(a,es22.14)') '  z, m                 = ',depth_km
+  else
+    write(iunit,'(a,es22.14)') '  depth, km            = ',depth_km
+  endif
   write(iunit,'(a)')         ''
   write(iunit,'(a,a)')       '  morton_hex           = ',loc%morton_hex
   write(iunit,'(a,i0,a,i0)') '  element              = ',loc%ielem,' of ',db%nelem
@@ -810,12 +1081,14 @@
   write(iunit,'(a,es22.14)') '  x_target             = ',loc%xyz_target(1)
   write(iunit,'(a,es22.14)') '  y_target             = ',loc%xyz_target(2)
   write(iunit,'(a,es22.14)') '  z_target             = ',loc%xyz_target(3)
-  write(iunit,'(a,es22.14)') '  location error, km   = ',loc%distance_km
+  write(iunit,'(a,es22.14)') '  location error, m    = ',loc%distance_m
   write(iunit,'(a)')         ''
-  write(iunit,'(a,es22.14)') '  theta                = ',loc%theta
-  write(iunit,'(a,es22.14)') '  phi                  = ',loc%phi
-  write(iunit,'(a,es22.14)') '  surface radius       = ',loc%r_surface
-  write(iunit,'(a)')         ''
+  if (.not. db%use_z) then
+    write(iunit,'(a,es22.14)') '  surface elevation, m = ',loc%elevation
+    write(iunit,'(a,2es22.14)') '  surface slope x, y   = ',loc%grad_h(1),loc%grad_h(2)
+    write(iunit,'(a,i0)')      '  depth iterations     = ',loc%niter_depth
+    write(iunit,'(a)')         ''
+  endif
   do i = 1,3
     select case (i)
     case (1) ; write(iunit,'(a,3es22.14)') '  nu(N,:)              = ',loc%nu(i,1),loc%nu(i,2),loc%nu(i,3)
@@ -825,7 +1098,7 @@
   enddo
   write(iunit,'(a)')         ''
   write(iunit,'(a,es22.14)') '  jacobian             = ',loc%jacobian
-  write(iunit,'(a,es22.14)') '  anchor residual      = ',loc%anchor_err
+  write(iunit,'(a,es22.14)') '  anchor residual, m   = ',loc%anchor_err
 
   end subroutine gf_print_location
 
@@ -857,7 +1130,7 @@
   implicit none
 
   double precision, intent(in) :: x
-  character(len=16) :: str
+  character(len=24) :: str
 
   write(str,'(f0.6)') x
 

@@ -29,11 +29,17 @@
 ##
 ## Green function extraction (gf3d), ported from specfem3d_globe src/gf3d.
 ##
-## This file holds the HDF5-free kernels only: shape functions,
-## interpolation, strain, moment tensor, source time functions, source
-## parsing, partial derivatives and weights. The database reader, the
-## locator, the seismogram driver, lib/libgf3d.a and bin/xgf3d follow in a
-## later change and extend this file.
+## Builds lib/libgf3d.a, bin/xgf3d and include/gf3d.mod when configured
+## --with-hdf5, and the HDF5-free kernels (shape functions, interpolation,
+## strain, moment tensor, source time functions, source parsing, partial
+## derivatives, weights) from any configuration.
+##
+## xgf3d is a *serial* link: plain ${FCCOMPILE_CHECK}, no $(MPILIBS), and an
+## object list without parallel.sharedmpi.o. $(LDFLAGS) is referenced
+## directly because the HDF5 libraries are appended to it (Makefile.in).
+## -lhdf5 is named there explicitly: gf_hdf5_read calls H5Dread_chunk from
+## the C API, and a link that names only the Fortran libraries fails with
+## "DSO missing from command line".
 ##
 #######################################
 
@@ -94,14 +100,49 @@ gf3d_KERNEL_SOLVER_OBJECTS = \
 	$O/calendar.spec.o \
 	$(EMPTY_MACRO)
 
+## the parts that read the database, and therefore need HDF5. gf3d.gf3d.o is
+## the public Fortran module, a re-export facade, so that a program needs
+## `use gf3d` and nothing else.
+gf3d_HDF5_OBJECTS = \
+	$O/gf_hdf5_read.gf3d.o \
+	$O/gf_database.gf3d.o \
+	$O/gf_element_io.gf3d.o \
+	$O/gf_locate.gf3d.o \
+	$O/gf_seismograms.gf3d.o \
+	$O/gf3d.gf3d.o \
+	$(EMPTY_MACRO)
+
+## the driver, linked against the library rather than archived into it
+gf3d_PROGRAM_OBJECTS = \
+	$O/gf3d_main.gf3d.o \
+	$(EMPTY_MACRO)
+
+## what the library takes from src/shared. search_kdtree's calls to
+## exit_MPI_without_rank and flush_IMAIN are satisfied by
+## $O/gf_mpi_stubs.gf3d.o.
+gf3d_SHARED_OBJECTS = \
+	$(gf3d_KERNEL_SHARED_OBJECTS) \
+	$O/heap_sort.shared.o \
+	$O/search_kdtree.shared.o \
+	$(EMPTY_MACRO)
+
+## the public Fortran module, installed for downstream callers
+gf3d_INCDIR = $B/include
+
+gf3d_INCLUDES = \
+	$(gf3d_INCDIR)/gf3d.$(FC_MODEXT) \
+	$(EMPTY_MACRO)
+
 ## Overridable, for a compiler that spells it differently. The gf3d objects
 ## are compiled position-independent so that the shared library added later
 ## can reuse them; nothing outside src/gf3d/ links them.
 FC_PICFLAG ?= -fPIC
 CC_PICFLAG ?= -fPIC
 
+## library contents of src/gf3d (everything except the program itself)
 gf3d_OBJECTS = \
 	$(gf3d_KERNEL_OBJECTS) \
+	$(gf3d_HDF5_OBJECTS) \
 	$(EMPTY_MACRO)
 
 gf3d_MODULES = \
@@ -117,16 +158,33 @@ gf3d_MODULES = \
 	$(FC_MODDIR)/gf_source.$(FC_MODEXT) \
 	$(FC_MODDIR)/gf_partials.$(FC_MODEXT) \
 	$(FC_MODDIR)/gf_weights.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_hdf5_read.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_database.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_element_io.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_locate.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf_seismograms.$(FC_MODEXT) \
+	$(FC_MODDIR)/gf3d.$(FC_MODEXT) \
+	$(gf3d_INCLUDES) \
 	$(EMPTY_MACRO)
 
-## Nothing is built by default yet: the library and the executable need the
-## database reader, which needs HDF5. Without HDF5 `make gf3d` says so
-## rather than succeeding silently.
+## The database format is HDF5-only, so the products are only built when
+## the tree was configured --with-hdf5. This gates what is built by default,
+## not what can be built: the pattern rules below are unconditional so that
+## tests/gf3d/ can compile the kernels from a plain ./configure.
+ifeq ($(HDF5), yes)
+
+gf3d_TARGETS = \
+	$L/libgf3d.a \
+	$E/xgf3d \
+	$(gf3d_INCLUDES) \
+	$(EMPTY_MACRO)
+
+else
+
 gf3d_TARGETS = \
 	$(EMPTY_MACRO)
 
-ifneq ($(HDF5), yes)
-
+## `make gf3d` would otherwise succeed silently with nothing to do
 gf3d: gf3d_no_hdf5
 
 gf3d_no_hdf5:
@@ -146,9 +204,30 @@ gf3d_kernels: $(gf3d_KERNEL_OBJECTS) $(gf3d_KERNEL_SHARED_OBJECTS) $(gf3d_KERNEL
 
 #######################################
 
+####
+#### rules for the library, the executable and the public module
+####
+
+$L/libgf3d.a: $(gf3d_OBJECTS) $(gf3d_SHARED_OBJECTS) $(gf3d_KERNEL_SOLVER_OBJECTS)
+	@-mkdir -p $L
+	-rm -f $@
+	$(AR) $(ARFLAGS) $@ $(gf3d_OBJECTS) $(gf3d_SHARED_OBJECTS) $(gf3d_KERNEL_SOLVER_OBJECTS)
+	$(RANLIB) $@
+
+$E/xgf3d: $(gf3d_PROGRAM_OBJECTS) $L/libgf3d.a
+	@-mkdir -p $E
+	${FCCOMPILE_CHECK} -o $@ $(gf3d_PROGRAM_OBJECTS) $L/libgf3d.a $(LDFLAGS)
+
+$(gf3d_INCDIR)/gf3d.$(FC_MODEXT): $O/gf3d.gf3d.o
+	@-mkdir -p $(gf3d_INCDIR)
+	cp -f $(FC_MODDIR)/gf3d.$(FC_MODEXT) $@
+
+#######################################
+
 ## compilation directories
 S := ${S_TOP}/src/gf3d
 $(gf3d_OBJECTS): S = ${S_TOP}/src/gf3d
+$(gf3d_PROGRAM_OBJECTS): S = ${S_TOP}/src/gf3d
 
 ####
 #### rule for each .o file below
@@ -166,6 +245,19 @@ $O/gf_stf.gf3d.o: $O/gf_par.gf3d.o
 $O/gf_source.gf3d.o: $O/gf_par.gf3d.o $O/gf_shared_params.gf3d.o
 $O/gf_partials.gf3d.o: $O/gf_par.gf3d.o $O/gf_stf.gf3d.o
 $O/gf_weights.gf3d.o: $O/gf_par.gf3d.o $O/gf_moment.gf3d.o
+$O/gf_hdf5_read.gf3d.o: $O/gf_par.gf3d.o
+$O/gf_database.gf3d.o: $O/gf_par.gf3d.o $O/gf_hdf5_read.gf3d.o $O/gf_shared_params.gf3d.o
+$O/gf_element_io.gf3d.o: $O/gf_par.gf3d.o $O/gf_hdf5_read.gf3d.o $O/gf_database.gf3d.o
+$O/gf_locate.gf3d.o: $O/gf_par.gf3d.o $O/gf_shared_params.gf3d.o $O/gf_element_io.gf3d.o \
+                     $O/gf_geometry.gf3d.o $O/gf_shape3D.gf3d.o $O/search_kdtree.shared.o
+$O/gf_seismograms.gf3d.o: $O/gf_par.gf3d.o $O/gf_database.gf3d.o $O/gf_shared_params.gf3d.o \
+                          $O/gf_element_io.gf3d.o $O/gf_interp.gf3d.o $O/gf_source.gf3d.o \
+                          $O/gf_strain.gf3d.o $O/gf_moment.gf3d.o $O/gf_stf.gf3d.o \
+                          $O/gf_partials.gf3d.o $O/gf_weights.gf3d.o $O/gf_geo_chain.gf3d.o
+$O/gf3d.gf3d.o: $O/gf_par.gf3d.o $O/gf_database.gf3d.o $O/gf_locate.gf3d.o \
+                $O/gf_source.gf3d.o $O/gf_seismograms.gf3d.o $O/gf_partials.gf3d.o \
+                $O/gf_stf.gf3d.o $O/gf_element_io.gf3d.o
+$O/gf3d_main.gf3d.o: $O/gf3d.gf3d.o
 
 ## unique object suffix: every rules.mk writes into the same $O, so the
 ## pattern rules of different subdirectories must not collide

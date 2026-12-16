@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -33,7 +33,7 @@
 !---- The database holds, per element and station,
 !----
 !----   displacement(a, d, i,j,k, t)
-!----     = the displacement at the GLL point, in Cartesian direction d,
+!----     = the displacement at the GLL point, in mesh direction d (x, y, z),
 !----       produced by a force at the *station* along its local direction a
 !----       (a: N=1, E=2, Z=3).
 !----
@@ -60,11 +60,10 @@
 !----   scale = src%factor_force_source / db%stations(ista)%factor_force_source
 !----
 !---- gf_cross_validate.py:reconstruct_force applies no such factor. That is
-!---- correct only by accident on the shipped examples: the Snakefile's
+!---- correct only by accident on globe's examples: the Snakefile's
 !---- reciprocal runs use FACTOR_FORCE = 1.0d15 and validation_data's
 !---- FORCESOLUTION also says 1.0d15, so the ratio is one. Both values are
-!---- non-dimensional (get_force divides by scaleF, and the writer stores the
-!---- attribute after the same division), so the ratio is unit-consistent.
+!---- in N.
 !----
 !---- For a moment-tensor source the same reciprocal normalisation applies,
 !---- but there is no source *force* to multiply back in -- the moment tensor
@@ -72,12 +71,7 @@
 !----
 !----   scale = 1 / db%stations(ista)%factor_force_source
 !----
-!---- with M already non-dimensionalised by scaleM inside get_cmt. This is
-!---- the factor gf_cross_validate.py writes as
-!---- mt_scale = 1/(SCALE_M * factor_force_nondim): our M supplies the first
-!---- half, this supplies the second. Unlike the force case the ratio is
-!---- *not* one on the shipped examples -- it is 1.05e10 -- so omitting it is
-!---- not a subtle error but a trace ten orders of magnitude too small.
+!---- with M in N.m, as get_cmt returns it.
 !----
 !---- The source time function, and the order of operations
 !---- ------------------------------------------------------
@@ -91,10 +85,9 @@
 !---- That convolution acts on the *contracted* trace, after the spatial
 !---- derivative for a moment tensor and after the direction contraction for
 !---- a force, never on the raw displacement. For a moment tensor that order
-!---- is required, not preferred: the reciprocal force pulse leaves the
-!---- planet with permanent momentum, so the raw displacement carries a
-!---- rigid translation growing linearly in time, and it is the strain that
-!---- removes it.
+!---- is required, not preferred: the reciprocal force pulse can leave the
+!---- model with a rigid motion, which the raw displacement carries and only
+!---- the strain removes.
 !----
 !---- Time axis
 !---- ---------
@@ -107,14 +100,12 @@
 !---- solver step i*subsample_step, whose simulation time is (it-1)*dt - t0.
 !----
 !---- The output axis is that axis extended to the left by whole samples,
-!---- with zeros, so that a requested start time -- by default 1.5*hdur, the
-!---- forward run's own -- is covered (gf_taxis_plan). Nothing is resampled
+!---- with zeros, so that a requested start time -- by default the forward
+!---- run's own, gf_default_t0 -- is covered (gf_taxis_plan). Nothing is resampled
 !---- and nothing removed: every stored sample and its time survive bitwise.
 !----
-!---- Use dt_sub = dt*subsample_step for anything that steps along this axis:
-!---- 0.4 s, not 0.1 s, in the shipped global example. GF3DF's GF%dt was
-!---- already the stored spacing, so a literal port silently uses the solver
-!---- step and is wrong by a factor of subsample_step.
+!---- Use dt_sub = dt*subsample_step for anything that steps along this axis,
+!---- not the solver step dt.
 !----
 
   module gf_seismograms
@@ -130,7 +121,7 @@
                     GF_NCOMP,GF3D_VERSION,GF_STF_TRUNC,GF_STF_HEAVI, &
                     GF_SRC_FORCE,GF_SRC_CMT
 
-  use gf_database, only: gf_dir_exists,gf_topo_elevation,gf_topo_gradient
+  use gf_database, only: gf_dir_exists
 
   use gf_shared_params, only: gf_init_shared_params
 
@@ -151,7 +142,7 @@
   use gf_partials, only: gf_partials_time,gf_partials_ndp, &
                          GF_NDP_LOC,GF_DP_NAME,GF_DP_UNIT,GF_DP_TIM
 
-  use gf_geo_chain, only: gf_geographic_jacobian
+  use gf_geo_chain, only: gf_source_jacobian
 
   use gf_weights, only: gf_weights_moment,gf_weights_force,gf_weights_mt,gf_weights_loc, &
                         gf_weights_replicate,gf_weights_contract,GF_NW_MT,GF_NW_LOC,GF_NW_MAX
@@ -169,8 +160,11 @@
   public :: gf_write_partials
   public :: gf_write_dump
 
-  ! component labels, in the stored force order (green_function_io.F90:38)
-  character(len=1), dimension(GF_NCOMP), parameter :: GF_COMP_NAME = (/ 'N','E','Z' /)
+  ! channel component letters, in the stored force order N, E, Z: the
+  ! solver's write_channel_name uses E/N/Z with a UTM projection and X/Y/Z
+  ! without one, where N is the mesh's y and E its x
+  character(len=1), dimension(GF_NCOMP), parameter :: GF_COMP_UTM  = (/ 'N','E','Z' /)
+  character(len=1), dimension(GF_NCOMP), parameter :: GF_COMP_MESH = (/ 'Y','X','Z' /)
 
   !-----------------------------------------------------------------
   ! everything about a source's position that does not depend on the
@@ -222,7 +216,7 @@
   !-----------------------------------------------------------------
   ! the per-extraction buffers, allocated once and reused for every station
   !
-  ! `displ` is the large one -- 21 MB in the shipped global example -- which
+  ! `displ` is the large one -- megabytes -- which
   ! is why the element is read once and the stations looped inside it. It
   ! is allocated only for a handle that keeps no elements: one that does
   ! reads straight into its cache and hands gf_seis_station that instead.
@@ -398,9 +392,10 @@
   double precision, dimension(NGLLX) :: hxi2,hpxi2,hppxi
   double precision, dimension(NGLLY) :: heta2,hpeta2,hppeta
   double precision, dimension(NGLLZ) :: hgam2,hpgam2,hppgam
-  double precision, dimension(1) :: no_spline
-  double precision :: elevation,delev_dlat,delev_dlon
-  integer :: nspl_use,iw,nw,ier
+  ! the angles gf_moment takes for globe's rotation and ignores here: a
+  ! Cartesian moment tensor does not turn with the source
+  double precision, parameter :: NO_ANGLE = 0.d0
+  integer :: iw,nw,ier
 
   geom%want_loc = (kind == 2)
 
@@ -412,45 +407,22 @@
     if (ierr /= GF_OK) return
   else
     call gf_strain_dweights(geom%hxi,hpxi,geom%heta,hpeta,geom%hgam,hpgam,loc%jinv,geom%dw)
-    call gf_rotate_moment_tensor(loc%theta,loc%phi,src%moment_tensor,geom%m_cart)
+    call gf_rotate_moment_tensor(NO_ANGLE,NO_ANGLE,src%moment_tensor,geom%m_cart)
   endif
 
   if (geom%want_loc) then
-    ! the differentiated weight table, the rotation's derivative and the
-    ! geographic map's derivative, once: none depends on the station
+    ! the differentiated weight table, the moment tensor map's derivative
+    ! (zero) and the source position map's, once: none depends on the station
     call gf_interp_weights_deriv2(loc%xi,loc%eta,loc%gamma,hxi2,hpxi2,hppxi,heta2,hpeta2,hppeta, &
                                   hgam2,hpgam2,hppgam)
     call gf_strain_ddweights(hxi2,hpxi2,hppxi,heta2,hpeta2,hppeta,hgam2,hpgam2,hppgam, &
                              loc%jinv,loc%djinv,geom%ddw)
 
-    call gf_rotate_moment_tensor_deriv(loc%theta,loc%phi,src%moment_tensor, &
+    call gf_rotate_moment_tensor_deriv(NO_ANGLE,NO_ANGLE,src%moment_tensor, &
                                        geom%dm_dtheta,geom%dm_dphi)
 
-    ! the elevation and its gradient, as gf_locate evaluated the elevation
-    elevation = 0.d0
-    delev_dlat = 0.d0
-    delev_dlon = 0.d0
-    if (db%topography) then
-      call gf_topo_elevation(db,src%latitude,src%longitude,elevation)
-      call gf_topo_gradient(db,src%latitude,src%longitude,delev_dlat,delev_dlon)
-    endif
-
-    ! the spline arrays only exist when the database has ELLIPTICITY set;
-    ! an unallocated allocatable cannot be passed, so the no-spline case
-    ! passes a length-one dummy instead
-    if (db%ellipticity) then
-      call gf_geographic_jacobian(src%latitude,src%longitude,src%depth,db%ellipticity, &
-                                  elevation,delev_dlat,delev_dlon, &
-                                  db%nspl,db%rspl,db%ellipicity_spline,db%ellipicity_spline2, &
-                                  db%R_PLANET,geom%dxds,geom%dtheta_dlat,geom%dphi_dlon,ierr)
-    else
-      no_spline(1) = 0.d0
-      nspl_use = 0
-      call gf_geographic_jacobian(src%latitude,src%longitude,src%depth,db%ellipticity, &
-                                  elevation,delev_dlat,delev_dlon, &
-                                  nspl_use,no_spline,no_spline,no_spline, &
-                                  db%R_PLANET,geom%dxds,geom%dtheta_dlat,geom%dphi_dlon,ierr)
-    endif
+    call gf_source_jacobian(db%suppress_utm,db%use_z,src%latitude,src%longitude,src%depth, &
+                            loc%grad_h,geom%dxds,ierr)
     if (ierr /= GF_OK) return
   endif
 
@@ -476,7 +448,7 @@
 
   ! the partials: a moment tensor only, as gf_seis requires
   if (kind >= 1 .and. src%source_type == GF_SRC_CMT) then
-    call gf_weights_mt(geom%dw,loc%theta,loc%phi,geom%w(:,:,:,:,2:1+GF_NW_MT))
+    call gf_weights_mt(geom%dw,NO_ANGLE,NO_ANGLE,geom%w(:,:,:,:,2:1+GF_NW_MT))
     geom%wscale(2:1+GF_NW_MT) = 1.d0/src%scale_moment
     geom%nw = 1 + GF_NW_MT
     if (geom%want_loc) then
@@ -694,15 +666,9 @@
       return
     endif
   endif
-  if (kind == 2 .and. db%topography .and. .not. db%topo_loaded) then
-    call gf_set_error(ierr,GF_ERR_ARG, &
-      'gf_seis_weights: the topography grid is not loaded; locate the source first')
-    return
-  endif
-
   ! see gf_locate_source: the per-process globals must be this handle's.
-  ! kind 2 reads the topography through them (gf_seis_geometry), and a
-  ! locate or open on another handle since may have left that one's there.
+  ! kind 2 projects through them (gf_source_jacobian), and a locate or open
+  ! on another handle since may have left that one's there.
   call gf_init_shared_params(db,ierr)
   if (ierr /= GF_OK) return
 
@@ -928,11 +894,9 @@
     return
   endif
 
-  if (kind == 2 .and. db%topography .and. .not. db%topo_loaded) then
-    call gf_set_error(ierr,GF_ERR_ARG, &
-      'gf_seis: the topography grid is not loaded; locate the source first')
-    return
-  endif
+  ! as in gf_seis_weights: kind 2 projects through the per-process globals
+  call gf_init_shared_params(db,ierr)
+  if (ierr /= GF_OK) return
 
   ! every station's amplitude factor, before any station runs
   do ista = 1,db%nstations
@@ -1104,34 +1068,116 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine gf_write_seis(db,src,loc,tax,stf,seis,t,onset,outdir,ierr)
+  function gf_channel_name(db,icomp) result(channel)
 
-! writes one ASCII file per station
+! the channel name the solver gives component icomp (1 N, 2 E, 3 Z) of a
+! trace sampled like the stored ones
 !
-! The format is a maintained interface, not a debugging convenience: the
-! comparison harness (utils/green_function/gf_compare.py) reads it, and
-! Stage 9 diffs against it. Keep the '#' header block, the fixed-order
-! `# key : values` lines that describe the conversion and the axis, and the
-! four columns.
+! The rule of write_channel_name and band_instrument_code
+! (write_seismograms.f90), which cannot be linked: their object file brings
+! the solver's MPI output routines with it. The band letter follows the
+! sampling of what is written. A forward run writes every
+! NTSTEP_BETWEEN_OUTPUT_SAMPLE steps and the database every subsample_step,
+! so the two can name the same component BXN and MXN.
+
+  implicit none
+
+  type(t_gfdb), intent(in) :: db
+  integer, intent(in) :: icomp
+  character(len=3) :: channel
+
+  ! local parameters
+  double precision :: sampling_rate
+  character(len=2) :: bic
+
+  sampling_rate = db%dt * dble(db%subsample_step)
+
+  bic = 'FX'
+  if (sampling_rate > 0.001d0)  bic = 'CX'
+  if (sampling_rate > 0.004d0)  bic = 'HX'
+  if (sampling_rate > 0.0125d0) bic = 'BX'
+  if (sampling_rate > 0.1d0)    bic = 'MX'
+  if (sampling_rate >= 1.0d0)   bic = 'LX'
+
+  if (db%suppress_utm) then
+    channel = bic//GF_COMP_MESH(icomp)
+  else
+    channel = bic//GF_COMP_UTM(icomp)
+  endif
+
+  end function gf_channel_name
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_write_trace(filename,nt,t,x,ierr)
+
+! one trace in the solver's ASCII format: time and value, list-directed, in
+! CUSTOM_REAL (write_output_ASCII_or_binary.f90)
+
+  use constants, only: CUSTOM_REAL
+
+  implicit none
+
+  character(len=*), intent(in) :: filename
+  integer, intent(in) :: nt
+  double precision, dimension(nt), intent(in) :: t,x
+  integer, intent(out) :: ierr
+
+  ! local parameters
+  integer :: it,iout,ios
+
+  open(newunit=iout,file=trim(filename),status='replace',action='write',iostat=ios)
+  if (ios /= 0) then
+    call gf_set_error(ierr,GF_ERR_IO,'could not open for writing: '//trim(filename))
+    return
+  endif
+
+  do it = 1,nt
+    write(iout,*,iostat=ios) real(t(it),kind=CUSTOM_REAL),real(x(it),kind=CUSTOM_REAL)
+    if (ios /= 0) exit
+  enddo
+
+  if (ios /= 0) then
+    close(iout,iostat=ios)
+    call gf_set_error(ierr,GF_ERR_IO,'could not write: '//trim(filename))
+    return
+  endif
+
+  close(iout,iostat=ios)
+  if (ios /= 0) then
+    call gf_set_error(ierr,GF_ERR_IO,'could not write: '//trim(filename))
+    return
+  endif
+
+  ierr = GF_OK
+
+  end subroutine gf_write_trace
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_write_seis(db,tax,seis,t,outdir,ierr)
+
+! writes the seismograms as the solver does: one file NET.STA.CHA.semd per
+! trace, displacement in m against time in s
 
   use constants, only: MAX_STRING_LEN
 
   implicit none
 
   type(t_gfdb), intent(in) :: db
-  type(t_gf_source), intent(in) :: src
-  type(t_gf_location), intent(in) :: loc
   type(t_gf_taxis), intent(in) :: tax
-  type(t_gf_stf), intent(in) :: stf
   double precision, dimension(db%nstations,GF_NCOMP,tax%nt), intent(in) :: seis
   double precision, dimension(tax%nt), intent(in) :: t
-  double precision, dimension(db%nstations), intent(in) :: onset
   character(len=*), intent(in) :: outdir
   integer, intent(out) :: ierr
 
   ! local parameters
   character(len=MAX_STRING_LEN) :: filename
-  integer :: ista,it,iout,ios
+  integer :: ista,icomp
   logical :: exists
 
   call gf_dir_exists(outdir,exists)
@@ -1141,25 +1187,11 @@
   endif
 
   do ista = 1,db%nstations
-
-    filename = trim(outdir)//'/'//trim(db%stations(ista)%id)//'.gf3d.txt'
-
-    open(newunit=iout,file=trim(filename),status='replace',action='write',iostat=ios)
-    if (ios /= 0) then
-      call gf_set_error(ierr,GF_ERR_IO,'could not open for writing: '//trim(filename))
-      return
-    endif
-
-    call gf_write_header(db,src,loc,ista,iout,tax,stf,onset(ista))
-    write(iout,'(a)') '# columns: t[s]  '//GF_COMP_NAME(1)//'[m]  ' &
-                      //GF_COMP_NAME(2)//'[m]  '//GF_COMP_NAME(3)//'[m]'
-
-    do it = 1,tax%nt
-      write(iout,'(4es24.16)') t(it),seis(ista,1,it),seis(ista,2,it),seis(ista,3,it)
+    do icomp = 1,GF_NCOMP
+      filename = trim(outdir)//'/'//trim(db%stations(ista)%id)//'.'//gf_channel_name(db,icomp)//'.semd'
+      call gf_write_trace(filename,tax%nt,t,seis(ista,icomp,:),ierr)
+      if (ierr /= GF_OK) return
     enddo
-
-    close(iout)
-
   enddo
 
   ierr = GF_OK
@@ -1170,26 +1202,18 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine gf_write_partials(db,src,loc,tax,stf,ndp,dp,t,outdir,ierr)
+  subroutine gf_write_partials(db,tax,ndp,dp,t,outdir,ierr)
 
-! writes one ASCII file of partial derivatives per station
-!
-! <NET>.<STA>.partials.txt, beside the seismogram: the same provenance and
-! conversion header as gf_write_seis, a `# partials` line naming the slots
-! and a `# units` line, then `t` followed by dp(ip,comp) for comp = N,E,Z
-! and ip = 1..ndp, ip varying fastest -- 1 + 3 ndp columns. Like the
-! seismogram format this is an interface, read by the tests and by Stage
-! 9's binding checks.
+! writes the partial derivatives, one file per trace and parameter:
+! NET.STA.CHA.semd.PAR with PAR = Mrr .. tim (GF_DP_NAME), in the format of
+! gf_write_seis and the units of GF_DP_UNIT
 
   use constants, only: MAX_STRING_LEN
 
   implicit none
 
   type(t_gfdb), intent(in) :: db
-  type(t_gf_source), intent(in) :: src
-  type(t_gf_location), intent(in) :: loc
   type(t_gf_taxis), intent(in) :: tax
-  type(t_gf_stf), intent(in) :: stf
   integer, intent(in) :: ndp
   double precision, dimension(ndp,db%nstations,GF_NCOMP,tax%nt), intent(in) :: dp
   double precision, dimension(tax%nt), intent(in) :: t
@@ -1197,8 +1221,8 @@
   integer, intent(out) :: ierr
 
   ! local parameters
-  character(len=MAX_STRING_LEN) :: filename,line
-  integer :: ista,it,ip,icomp,iout,ios
+  character(len=MAX_STRING_LEN) :: filename
+  integer :: ista,ip,icomp
   logical :: exists
 
   if (ndp < 1 .or. ndp > GF_NDP_LOC) then
@@ -1213,36 +1237,14 @@
   endif
 
   do ista = 1,db%nstations
-
-    filename = trim(outdir)//'/'//trim(db%stations(ista)%id)//'.partials.txt'
-
-    open(newunit=iout,file=trim(filename),status='replace',action='write',iostat=ios)
-    if (ios /= 0) then
-      call gf_set_error(ierr,GF_ERR_IO,'could not open for writing: '//trim(filename))
-      return
-    endif
-
-    call gf_write_header(db,src,loc,ista,iout,tax,stf)
-
-    line = ''
-    do ip = 1,ndp
-      line = trim(line)//' '//GF_DP_NAME(ip)
+    do icomp = 1,GF_NCOMP
+      do ip = 1,ndp
+        filename = trim(outdir)//'/'//trim(db%stations(ista)%id)//'.'//gf_channel_name(db,icomp) &
+                   //'.semd.'//GF_DP_NAME(ip)
+        call gf_write_trace(filename,tax%nt,t,dp(ip,ista,icomp,:),ierr)
+        if (ierr /= GF_OK) return
+      enddo
     enddo
-    write(iout,'(a,i0,a)') '# partials   : ',ndp,trim(line)
-    line = ''
-    do ip = 1,ndp
-      line = trim(line)//' '//trim(GF_DP_UNIT(ip))
-    enddo
-    write(iout,'(a)') '# units      :'//trim(line)
-    write(iout,'(a)') '# columns: t[s]  then dp(ip,comp) for comp = '//GF_COMP_NAME(1)//','// &
-                      GF_COMP_NAME(2)//','//GF_COMP_NAME(3)//' and ip = 1..ndp, ip varying fastest'
-
-    do it = 1,tax%nt
-      write(iout,'(*(es24.16))') t(it),((dp(ip,ista,icomp,it),ip = 1,ndp),icomp = 1,GF_NCOMP)
-    enddo
-
-    close(iout)
-
   enddo
 
   ierr = GF_OK
@@ -1452,20 +1454,13 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine gf_write_header(db,src,loc,ista,iout,tax,stf,onset)
+  subroutine gf_write_header(db,src,loc,ista,iout)
 
-! the '#' provenance block shared by every output format
+! the '#' provenance block of the --dump files
 !
 ! Everything needed to reproduce the trace: which database, which source,
-! which element and where in it, and the time axis. A trace whose provenance
-! has to be reconstructed from the filename is a trace nobody can check.
-!
-! `tax`, `stf` and `onset` are optional because the three writers do not all
-! have them. --dump runs before a plan exists and passes none; the partials
-! file has no per-station onset. The order of the lines below is the order
-! both formats have always emitted and is compared byte for byte by
-! check_reference.sh, so an `if (present(...))` that moves a line is a
-! defect even though every line is still written.
+! which element and where in it, and the time axis. The seismogram files
+! have no such block: they are the solver's two columns.
 
   implicit none
 
@@ -1474,45 +1469,20 @@
   type(t_gf_location), intent(in) :: loc
   integer, intent(in) :: ista
   integer, intent(in) :: iout
-  type(t_gf_taxis), intent(in), optional :: tax
-  type(t_gf_stf), intent(in), optional :: stf
-  double precision, intent(in), optional :: onset
 
   write(iout,'(a)')  '# xgf3d '//GF3D_VERSION
   write(iout,'(a)')  '# database    : '//trim(db%path)
   write(iout,'(a)')  '# source      : '//trim(src%filename)
-  write(iout,'(a,3es24.16)') '# source lat/lon/depth_km : ', &
+  write(iout,'(a,3es24.16)') '# source coordinates      : ', &
                              src%latitude,src%longitude,src%depth
   write(iout,'(a)')  '# element     : '//loc%morton_hex
   write(iout,'(a,3es24.16)') '# xi,eta,gamma            : ',loc%xi,loc%eta,loc%gamma
   write(iout,'(a)')  '# station     : '//trim(db%stations(ista)%id)
-  write(iout,'(a,3es24.16)') '# station lat/lon/depth_m : ', &
+  write(iout,'(a,3es24.16)') '# station coordinates     : ', &
                              db%stations(ista)%latitude,db%stations(ista)%longitude, &
                              db%stations(ista)%depth
   write(iout,'(a,2es24.16,i12)') '# t0, dt_sub, nt          : ', &
                              db%t0,db%dt*dble(db%subsample_step),db%nt_subsampled
-
-  ! the conversion and the axis, machine-parsable
-  if (present(stf)) then
-    write(iout,'(a,a)')               '# stf kind   : ',trim(gf_stf_kind_name(stf%kind_stf))
-    write(iout,'(a,4es24.16)')        '# stf hdur   : ',stf%hdur_src,stf%hdur_target,stf%hdur_db,stf%hdur_corr
-    write(iout,'(a,es24.16,i12,l4)')  '# stf kernel : ',stf%trunc,stf%khalf,stf%guard
-  endif
-
-  if (present(onset)) then
-    write(iout,'(a,es24.16)')         '# stf onset  : ',onset
-    if (present(stf)) write(iout,'(a,a)') '# stf note   : ',trim(stf%note)
-  endif
-
-  if (present(tax)) then
-    write(iout,'(a,es24.16,4i12)')    '# axis       : ',tax%dt,tax%subsample_step,tax%nt_db,tax%npad,tax%nt
-    write(iout,'(a,4es24.16)')        '# axis t0    : ',tax%t0_db,tax%t0_req,tax%t0,tax%t_first
-  endif
-
-  if (present(onset) .and. present(stf)) then
-    write(iout,'(a,i0,a)')            '# edge       : trailing ',stf%khalf, &
-                                      ' samples use zero-extended data; leading samples assume silence before the database start'
-  endif
 
   end subroutine gf_write_header
 

@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -30,12 +30,13 @@
 !---- displacement field of one (element, station) pair.
 !----
 !---- Layout, from the writer, which is the authoritative description
-!---- (src/specfem3D/green_function_metadata.F90:150-162 and
-!---- src/specfem3D/green_function_io.F90:35-49):
+!---- (src/specfem3D/green_function_metadata.F90 and
+!---- src/specfem3D/green_function_io.F90):
 !----
 !----   elements/{morton_hex}/coordinates.h5
 !----       xyz(3,NGLLX,NGLLY,NGLLZ)                     Fortran order
-!----       attributes cx, cy, cz, morton_hex
+!----       elevation(NGLLX,NGLLY,NGLLZ)                 free-surface elevation, m
+!----       attributes cx, cy, cz, morton_hex, medium
 !----
 !----   elements/{morton_hex}/{NET}.{STA}.h5
 !----       displacement(3_force,3_disp,NGLLX,NGLLY,NGLLZ,nt_sub)
@@ -74,6 +75,8 @@
                           gf_h5_dset_dims,gf_h5_dset_type_size, &
                           gf_h5_read_4d_d,gf_h5_read_displ_chunks,GF_H5_ORDER_DISPL, &
                           GF_H5_ORDER_ATM
+
+  use gf_database, only: gf_check_element_file
 
   implicit none
 
@@ -142,9 +145,15 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine gf_read_element_coords(db,ielem,xyz_elem,ierr)
+  subroutine gf_read_element_coords(db,ielem,xyz_elem,ierr,elev_elem)
 
 ! reads the GLL coordinates of one element, widened to double precision
+!
+! elev_elem, if present, gets the free-surface elevation (m) the solver
+! would use above each GLL point, stored in the same file. It is zero for a
+! database in z mode (USE_SOURCES_RECEIVERS_Z), where it has no meaning.
+! An element that is not elastic, or has no elevation, is an error here as
+! it is in gf_open, which does not look at every element unless asked.
 
   use constants, only: NGLLX,NGLLY,NGLLZ,NDIM,MAX_STRING_LEN
 
@@ -154,14 +163,18 @@
   integer, intent(in) :: ielem
   double precision, dimension(NDIM,NGLLX,NGLLY,NGLLZ), intent(out) :: xyz_elem
   integer, intent(out) :: ierr
+  double precision, dimension(NGLLX,NGLLY,NGLLZ), intent(out), optional :: elev_elem
 
   ! local parameters
   character(len=MAX_STRING_LEN) :: filename
   integer(kind=GF_HID) :: fid
   integer(kind=8), dimension(4) :: dims
+  integer(kind=8), dimension(3) :: dims3
+  double precision, dimension(1,NGLLX,NGLLY,NGLLZ) :: elev
   integer :: ndims,ierr2
 
   xyz_elem(:,:,:,:) = 0.d0
+  if (present(elev_elem)) elev_elem(:,:,:) = 0.d0
 
   call gf_element_path(db,ielem,0,filename,ierr)
   if (ierr /= GF_OK) return
@@ -169,6 +182,9 @@
   call gf_h5_file_open(filename,fid,ierr)
   if (ierr /= GF_OK) return
   call count_file_read(db)
+
+  call gf_check_element_file(fid,db%use_z,filename,ierr)
+  if (ierr /= GF_OK) goto 99
 
   ndims = 4
   call gf_h5_dset_dims(fid,'xyz',ndims,dims,ierr)
@@ -182,6 +198,23 @@
   endif
 
   call gf_h5_read_4d_d(fid,'xyz',NDIM,NGLLX,NGLLY,NGLLZ,xyz_elem,ierr)
+  if (ierr /= GF_OK) goto 99
+
+  if (present(elev_elem) .and. .not. db%use_z) then
+    ndims = 3
+    call gf_h5_dset_dims(fid,'elevation',ndims,dims3,ierr)
+    if (ierr /= GF_OK) goto 99
+    if (ndims /= 3 .or. dims3(1) /= NGLLX .or. dims3(2) /= NGLLY .or. dims3(3) /= NGLLZ) then
+      call gf_set_error(ierr,GF_ERR_FORMAT, &
+        'unexpected shape for elevation, expected (NGLLX,NGLLY,NGLLZ), in '//trim(filename))
+      goto 99
+    endif
+    ! the same numbers in the same order: a leading extent of one changes
+    ! only how the buffer is declared
+    call gf_h5_read_4d_d(fid,'elevation',1,NGLLX,NGLLY,NGLLZ,elev,ierr)
+    if (ierr /= GF_OK) goto 99
+    elev_elem(:,:,:) = elev(1,:,:,:)
+  endif
 
 99 continue
   call gf_h5_file_close(fid,ierr2)
@@ -475,7 +508,7 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine gf_element_coords(db,ielem,xyz_elem,ierr)
+  subroutine gf_element_coords(db,ielem,xyz_elem,elev_elem,ierr)
 
 ! gf_read_element_coords, through the handle's coordinate store
 !
@@ -484,7 +517,8 @@
 ! hit reads no file; a miss reads coordinates.h5 and takes a free entry,
 ! or else the least recently used one. What comes back is the same doubles
 ! either way: the store holds what the read returned. A handle with no
-! store, or one gf_open did not make, reads every time.
+! store, or one gf_open did not make, reads every time. The elevation comes
+! from the same file and is kept in the same entry; in z mode it is zero.
 
   use constants, only: NGLLX,NGLLY,NGLLZ,NDIM
 
@@ -493,6 +527,7 @@
   type(t_gfdb), intent(in) :: db
   integer, intent(in) :: ielem
   double precision, dimension(NDIM,NGLLX,NGLLY,NGLLZ), intent(out) :: xyz_elem
+  double precision, dimension(NGLLX,NGLLY,NGLLZ), intent(out) :: elev_elem
   integer, intent(out) :: ierr
 
   ! local parameters
@@ -504,11 +539,11 @@
   ! Fortran does not short-circuit, and xyz_capacity must not be evaluated
   ! when db%cache is not associated.
   if (.not. associated(db%cache) .or. ielem < 1 .or. ielem > db%nelem) then
-    call gf_read_element_coords(db,ielem,xyz_elem,ierr)
+    call gf_read_element_coords(db,ielem,xyz_elem,ierr,elev_elem)
     return
   endif
   if (db%cache%xyz_capacity == 0) then
-    call gf_read_element_coords(db,ielem,xyz_elem,ierr)
+    call gf_read_element_coords(db,ielem,xyz_elem,ierr,elev_elem)
     return
   endif
 
@@ -519,12 +554,14 @@
   k = c%xyz_slot(ielem)
   if (k > 0) then
     xyz_elem(:,:,:,:) = c%xyz_pool(:,:,:,:,k)
+    elev_elem(:,:,:) = 0.d0
+    if (allocated(c%elev_pool)) elev_elem(:,:,:) = c%elev_pool(:,:,:,k)
     c%xyz_last(k) = c%tick
     ierr = GF_OK
     return
   endif
 
-  call gf_read_element_coords(db,ielem,xyz_elem,ierr)
+  call gf_read_element_coords(db,ielem,xyz_elem,ierr,elev_elem)
   if (ierr /= GF_OK) return
 
   ! a free entry, else the least recently used
@@ -539,6 +576,7 @@
   if (c%xyz_ielem(k) /= 0) c%xyz_slot(c%xyz_ielem(k)) = 0
 
   c%xyz_pool(:,:,:,:,k) = xyz_elem(:,:,:,:)
+  if (allocated(c%elev_pool)) c%elev_pool(:,:,:,k) = elev_elem(:,:,:)
   c%xyz_ielem(k) = ielem
   c%xyz_last(k) = c%tick
   c%xyz_slot(ielem) = k

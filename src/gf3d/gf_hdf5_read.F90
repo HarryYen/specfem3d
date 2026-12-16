@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -112,6 +112,8 @@
   public :: gf_h5_has_dset
   public :: gf_h5_read_attr_i
   public :: gf_h5_read_attr_d
+  public :: gf_h5_read_attr_dn
+  public :: gf_h5_read_attr_s
   public :: gf_h5_dset_dims
   public :: gf_h5_dset_type_size
   public :: gf_h5_read_1d_d
@@ -391,6 +393,144 @@
 #endif
 
   end subroutine gf_h5_read_attr_d
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_h5_read_attr_dn(loc_id,name,n,val,ierr)
+
+! reads an attribute that is an array of n doubles
+!
+! The stored extent is checked first: h5aread_f copies the whole attribute,
+! so one longer than `val` would overrun it.
+
+  implicit none
+
+  integer(kind=GF_HID), intent(in) :: loc_id
+  character(len=*), intent(in) :: name
+  integer, intent(in) :: n
+  double precision, dimension(n), intent(out) :: val
+  integer, intent(out) :: ierr
+
+#ifdef USE_HDF5
+  integer(kind=GF_HID) :: attr_id,space_id
+  integer(HSIZE_T), dimension(1) :: adim
+  integer(HSIZE_T) :: npoints
+  integer :: hdferr,hdferr2
+
+  val(:) = 0.d0
+  adim(1) = n
+
+  call h5aopen_f(loc_id, trim(name), attr_id, hdferr)
+  if (hdferr /= 0) then
+    call gf_set_error(ierr,GF_ERR_FORMAT,'missing attribute: '//trim(name))
+    return
+  endif
+
+  npoints = 0
+  call h5aget_space_f(attr_id, space_id, hdferr)
+  if (hdferr == 0) then
+    call h5sget_simple_extent_npoints_f(space_id, npoints, hdferr)
+    call h5sclose_f(space_id, hdferr2)
+  endif
+  if (hdferr /= 0 .or. npoints /= int(n,kind=HSIZE_T)) then
+    call h5aclose_f(attr_id, hdferr)
+    call gf_set_error(ierr,GF_ERR_FORMAT,'attribute has an unexpected length: '//trim(name))
+    return
+  endif
+
+  call h5aread_f(attr_id, H5T_NATIVE_DOUBLE, val, adim, hdferr)
+  call h5aclose_f(attr_id, hdferr2)
+  if (hdferr /= 0) then
+    call gf_set_error(ierr,GF_ERR_HDF5,'could not read attribute: '//trim(name))
+    return
+  endif
+
+  ierr = GF_OK
+#else
+  val(:) = 0.d0
+  call gf_set_error(ierr,GF_ERR_NO_HDF5,'this build has no HDF5 support')
+#endif
+
+  end subroutine gf_h5_read_attr_dn
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_h5_read_attr_s(loc_id,name,val,ierr)
+
+! reads a fixed-length string attribute, blank-padded into `val`
+!
+! Read with the attribute's own type, as the writer's gf_read_attr_string
+! does (green_function_metadata.F90). A variable-length string, or one longer
+! than `val`, is refused: its size says nothing about how much is copied.
+
+  implicit none
+
+  integer(kind=GF_HID), intent(in) :: loc_id
+  character(len=*), intent(in) :: name
+  character(len=*), intent(out) :: val
+  integer, intent(out) :: ierr
+
+#ifdef USE_HDF5
+  integer(kind=GF_HID) :: attr_id,type_id
+  integer(HSIZE_T), dimension(1) :: adim
+  integer(SIZE_T) :: slen
+  integer :: hdferr,hdferr2,iclass
+  logical :: is_vlen,ok
+
+  val = ''
+  adim(1) = 1
+
+  call h5aopen_f(loc_id, trim(name), attr_id, hdferr)
+  if (hdferr /= 0) then
+    call gf_set_error(ierr,GF_ERR_FORMAT,'missing string attribute: '//trim(name))
+    return
+  endif
+
+  call h5aget_type_f(attr_id, type_id, hdferr)
+  if (hdferr /= 0) then
+    call h5aclose_f(attr_id, hdferr)
+    call gf_set_error(ierr,GF_ERR_HDF5,'could not read the type of attribute: '//trim(name))
+    return
+  endif
+
+  ok = .false.
+  is_vlen = .true.
+  slen = 0
+  call h5tget_class_f(type_id, iclass, hdferr)
+  if (hdferr == 0 .and. iclass == H5T_STRING_F) then
+    call h5tis_variable_str_f(type_id, is_vlen, hdferr)
+    if (hdferr == 0 .and. .not. is_vlen) then
+      call h5tget_size_f(type_id, slen, hdferr)
+      ok = (hdferr == 0 .and. slen >= 1 .and. slen <= int(len(val),kind=SIZE_T))
+    endif
+  endif
+
+  if (ok) call h5aread_f(attr_id, type_id, val(1:int(slen)), adim, hdferr)
+
+  call h5tclose_f(type_id, hdferr2)
+  call h5aclose_f(attr_id, hdferr2)
+
+  if (.not. ok) then
+    call gf_set_error(ierr,GF_ERR_FORMAT,'attribute is not a short fixed-length string: '//trim(name))
+    return
+  endif
+  if (hdferr /= 0) then
+    val = ''
+    call gf_set_error(ierr,GF_ERR_HDF5,'could not read string attribute: '//trim(name))
+    return
+  endif
+
+  ierr = GF_OK
+#else
+  val = ''
+  call gf_set_error(ierr,GF_ERR_NO_HDF5,'this build has no HDF5 support')
+#endif
+
+  end subroutine gf_h5_read_attr_s
 
 !
 !-------------------------------------------------------------------------------------------------

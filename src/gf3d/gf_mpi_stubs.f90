@@ -154,6 +154,21 @@
 !-------------------------------------------------------------------------------------------------
 !
 
+  subroutine flush_IMAIN()
+
+! search_kdtree.f90 flushes the solver's main output after its own report,
+! which the library never asks for (be_verbose is off)
+
+  implicit none
+
+  continue
+
+  end subroutine flush_IMAIN
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
   subroutine read_external_stf(isource,user_source_time_function,external_stf_filename)
 
 ! serial replacement for src/specfem3D/read_external_stf.f90

@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -36,18 +36,34 @@
 !---- modules that implement it; the only code here is gf_release() and the
 !---- extraction entry points, which exist to spare a caller a sequence it
 !---- would otherwise have to get right itself. gf_extract() is that
-!---- sequence, and every interface -- the two Fortran entries, the C ABI
-!---- and xgf3d --seis -- runs it rather than a copy of it.
+!---- sequence, and every interface -- the two Fortran entries and
+!---- xgf3d --seis -- runs it rather than a copy of it.
 !----
 !---- Build and link
 !---- --------------
 !----     make gf3d
-!---- installs include/gf3d.mod beside include/gf3d.h, so
+!---- installs include/gf3d.mod, so
 !----
 !----     <FC> myprog.f90 -I<repo>/include -L<repo>/lib -lgf3d <HDF5 link line>
 !----
-!---- links against the static library. lib/libgf3d.so is the same library as
-!---- a shared object, for ctypes and for anything that dlopen()s it.
+!---- links against the static library.
+!----
+!---- Source positions, components and units
+!---- --------------------------------------
+!---- A source position is the three numbers of a CMTSOLUTION or FORCESOLUTION
+!---- as the run that wrote the database would read them: latorUTM and
+!---- longorUTM in degrees, or in m when SUPPRESS_UTM_PROJECTION was set, and
+!---- a depth below the free surface in km, or z in m when
+!---- USE_SOURCES_RECEIVERS_Z was set. The fields and arguments keep the
+!---- names latitude, longitude and depth.
+!----
+!---- Seismograms are displacement in m, components N, E, Z: the mesh's
+!---- y, x and z. Moment tensors are in the Harvard convention of the
+!---- CMTSOLUTION file (r up, t south, p east). The partials are per dyne-cm
+!---- for the six moment-tensor components, per degree for latorUTM and
+!---- longorUTM (per m with SUPPRESS_UTM_PROJECTION), per km for depth (per m
+!---- with USE_SOURCES_RECEIVERS_Z) and per s for the centroid time.
+!---- GF_DP_UNIT holds the units of the projected, depth-based case.
 !----
 !---- Relation to GF3DF
 !---- -----------------
@@ -58,9 +74,9 @@
 !---- cosmetic:
 !----
 !----   * t_source there carries Mrr..Mtp in dyne-cm and a `time_shift`;
-!----     t_gf_source here carries a non-dimensional moment_tensor(6) and
-!----     min_tshift_src_original, because get_cmt() has already divided by
-!----     scaleM. Multiply by src%scale_moment to get dyne-cm back.
+!----     t_gf_source here carries moment_tensor(6) in N.m and
+!----     min_tshift_src_original, as get_cmt() returns them. Multiply by
+!----     src%scale_moment to get dyne-cm back.
 !----   * read_GF(file) + GF%get_kdtree() becomes gf_open(dir,db,ierr): the
 !----     database is a directory tree, not one file, and the kd-tree is
 !----     built on the first locate.
@@ -103,8 +119,7 @@
 
   !--- opening and interrogating a database
   use gf_database, only: &
-    gf_open, gf_close, gf_cache_stats, gf_load_topo, gf_check_completion, gf_print_info, &
-    gf_topo_elevation, gf_topo_gradient
+    gf_open, gf_close, gf_cache_stats, gf_check_completion, gf_print_info
 
   !--- sources
   use gf_source, only: &
@@ -138,11 +153,6 @@
     GF_DP_MRR, GF_DP_MTT, GF_DP_MPP, GF_DP_MRT, GF_DP_MRP, GF_DP_MTP, &
     GF_DP_LAT, GF_DP_LON, GF_DP_DEP, GF_DP_TIM, &
     GF_DP_NAME, GF_DP_UNIT
-
-  !--- SAC output. Only the whole-database writer: the header record and the
-  !--- single-trace writer are for xgf3d and for the tests, and exporting
-  !--- them would mean exporting t_gf_sac_header with them.
-  use gf_sac, only: gf_write_sac, GF_SAC_CHANNEL
 
   implicit none
 
@@ -193,7 +203,7 @@
 !
 ! `t0` is where the output axis starts, in seconds before the centroid time,
 ! and must be non-negative. gf_default_t0() returns what specfem's own
-! forward run would use (1.5*hdur for a CMT); pass that unless there is a
+! forward run would use (2*hdur for a CMT); pass that unless there is a
 ! reason to choose another.
 !
 ! For the partial derivatives as well, call get_partials. `src` is
@@ -201,7 +211,7 @@
 
   implicit none
 
-  type(t_gfdb), intent(inout) :: db          ! inout: the topography grid loads lazily
+  type(t_gfdb), intent(in) :: db
   type(t_gf_source), intent(in) :: src
   double precision, intent(in) :: t0
   double precision, dimension(:,:,:), allocatable, intent(out) :: synt
@@ -243,7 +253,7 @@
 
   implicit none
 
-  type(t_gfdb), intent(inout) :: db
+  type(t_gfdb), intent(in) :: db
   type(t_gf_source), intent(in) :: src
   double precision, intent(in) :: t0
   integer, intent(in) :: kind
@@ -293,7 +303,7 @@
 
   implicit none
 
-  type(t_gfdb), intent(inout) :: db
+  type(t_gfdb), intent(in) :: db
   type(t_gf_source), intent(in) :: src
   double precision, intent(in) :: t0
   integer, intent(in) :: kind
@@ -402,7 +412,7 @@
 
   implicit none
 
-  type(t_gfdb), intent(inout) :: db          ! inout: the topography grid loads lazily
+  type(t_gfdb), intent(in) :: db
   type(t_gf_source), intent(in) :: src
   integer, intent(in) :: kind,ndw
   double precision, dimension(GF_NCOMP*NGLLX*NGLLY*NGLLZ), intent(out) :: w

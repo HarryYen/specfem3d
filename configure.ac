@@ -353,6 +353,11 @@ AC_FC_PP_SRCEXT(F90) dnl Because AC_FC_PP_DEFINE messes with things.
 
 AC_PROG_CC
 
+# archiver, needed to build the static library lib/libgf3d.a
+# note: this project does not use automake, so AM_PROG_AR must not be used here
+AC_CHECK_TOOL([AR],[ar],[:])
+AC_PROG_RANLIB
+
 ############################################################
 
 #checks for Scotch
@@ -835,6 +840,7 @@ AS_IF([test x"$want_vtk" != xno], [
 ### HDF5
 ###
 
+have_hdf5_version_2=no
 AS_IF([test x"$want_hdf5" != xno], [
     AS_BOX([HDF5])
     AC_MSG_NOTICE([HDF5 is enabled])
@@ -846,7 +852,13 @@ AS_IF([test x"$want_hdf5" != xno], [
     # HDF5 checking for Fortran
     AC_LANG_PUSH(Fortran)
     AC_MSG_CHECKING([for HDF5 modules])
-    FCFLAGS="$HDF5_FCFLAGS $FCFLAGS"
+    # the Makefile adds HDF5_FCFLAGS and HDF5_INCLUDES itself, so the flags
+    # changed for the tests below are restored after them
+    hdf5_save_FCFLAGS="$FCFLAGS"
+    hdf5_save_LIBS="$LIBS"
+    if test "x$HDF5_FCFLAGS" != "x"; then
+      FCFLAGS="$HDF5_FCFLAGS $FCFLAGS"
+    fi
     # adds include directory
     if test "x$HDF5_INC" != "x"; then
       HDF5_INCLUDES="-I$HDF5_INC"
@@ -863,9 +875,32 @@ AS_IF([test x"$want_hdf5" != xno], [
       AC_MSG_RESULT(no)
       AC_MSG_ERROR([HDF5 module not found; is HDF5 built with Fortran support for this compiler?])
     ])
+
+    # HDF5 2.x: H5Dread_chunk became a macro for H5Dread_chunk2, which takes
+    # one more argument (used in src/gf3d/gf_hdf5_read.F90)
+    AC_MSG_CHECKING([for H5Dread_chunk2 (HDF5 version 2)])
+    LIBS="$HDF5_LIBS -lhdf5 $LIBS"
+    AC_LINK_IFELSE([
+      AC_LANG_PROGRAM([], [[
+      interface
+      subroutine h5chunk2() bind(C,name='H5Dread_chunk2')
+      end subroutine h5chunk2
+      end interface
+      call h5chunk2()
+      ]])
+    ], [
+      AC_MSG_RESULT(yes)
+      have_hdf5_version_2=yes
+    ], [
+      AC_MSG_RESULT(no)
+    ])
+
+    FCFLAGS="$hdf5_save_FCFLAGS"
+    LIBS="$hdf5_save_LIBS"
     AC_LANG_POP([Fortran])
     AC_SUBST([HDF5_INCLUDES])
 ])
+AM_CONDITIONAL([COND_HDF5_VERSION_2], [test x"$have_hdf5_version_2" = xyes])
 
 ##
 ## Git version info

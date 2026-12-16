@@ -1,13 +1,13 @@
 !=====================================================================
 !
-!                       S p e c f e m 3 D  G l o b e
-!                       ----------------------------
+!                          S p e c f e m 3 D
+!                          -----------------
 !
 !     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
-!                        Princeton University, USA
-!                and CNRS / University of Marseille, France
+!                              CNRS, France
+!                       and Princeton University, USA
 !                 (there are currently many more authors!)
-! (c) Princeton University and CNRS / University of Marseille, April 2014
+!                           (c) October 2017
 !
 ! This program is free software; you can redistribute it and/or modify
 ! it under the terms of the GNU General Public License as published by
@@ -31,7 +31,7 @@
 !---- Layout written by src/specfem3D/green_function_*.F90:
 !----
 !----   {GFDB}/mesh_info.h5                       simulation-wide parameters
-!----   {GFDB}/elements/{morton_hex}/coordinates.h5     xyz(3,5,5,5) + centroid
+!----   {GFDB}/elements/{morton_hex}/coordinates.h5     xyz(3,5,5,5) + elevation(5,5,5) + centroid + medium
 !----   {GFDB}/elements/{morton_hex}/{net}.{sta}.h5     displacement(3,3,5,5,5,nt_sub)
 !----   {GFDB}/stations/{net}.{sta}.h5            station metadata + stf
 !----
@@ -67,7 +67,8 @@
   use gf_hdf5_read, only: GF_HID,gf_h5_init,gf_h5_file_open,gf_h5_file_close, &
                           gf_h5_has_attr,gf_h5_has_dset, &
                           gf_h5_read_attr_i,gf_h5_read_attr_d, &
-                          gf_h5_dset_dims,gf_h5_read_1d_d,gf_h5_read_2d_i
+                          gf_h5_read_attr_dn,gf_h5_read_attr_s, &
+                          gf_h5_dset_dims,gf_h5_read_1d_d
 
   use gf_shared_params, only: gf_init_shared_params
 
@@ -78,18 +79,15 @@
   public :: gf_open
   public :: gf_close
   public :: gf_cache_stats
-  public :: gf_load_topo
   public :: gf_check_completion
   public :: gf_print_info
-  ! exported for gf_locate.F90, which needs the surface elevation on the
-  ! geographic chain. Keeping the get_topo_bathy() call in this module means
-  ! gf_geometry.F90 stays free of model_topo_bathy.shared.o and its MPI stubs.
-  public :: gf_topo_elevation
-  public :: gf_topo_gradient
   ! exported for gf_seismograms.F90, which must check an output directory
   ! before writing into it. Fortran's inquire(file=) does not answer
   ! reliably for directories, so this goes through gf_dirlist.c.
   public :: gf_dir_exists
+  ! exported for gf_element_io.F90, so that an element gf_open did not look
+  ! at is still refused when its coordinates are read
+  public :: gf_check_element_file
 
   ! unit numbers used for the plain-text / stream reads
   integer, parameter :: IIN_GF = 71
@@ -110,13 +108,15 @@
 !
 ! The contract is "open once, extract many": this reads the element index,
 ! every station's metadata and source time function, and validates the
-! database against the current build — but none of the bulk arrays. The
-! 58 MB topography grid is left to gf_load_topo().
+! database against the current build — but none of the bulk arrays.
 !
-! check_completion (default .true.) additionally opens every
-! element-station file to verify its computed_ALL flag. That is
-! nelem * nstations file opens; later stages that have already validated a
-! handle may pass .false.
+! check_completion (default .true.) additionally opens every element's
+! coordinates.h5, to refuse an element that is not elastic or that lacks the
+! surface elevation, and every element-station file to verify its
+! computed_ALL flag. That is nelem * (1 + nstations) file opens; later stages
+! that have already validated a handle may pass .false. The first element is
+! checked either way, and every element is checked again when its coordinates
+! are read (gf_read_element_coords).
 !
 ! max_elements (default 0) is how many elements the handle keeps in memory
 ! between extractions, each gf_element_bytes(db) large, allocated when
@@ -211,6 +211,9 @@
   do_check = .true.
   if (present(check_completion)) do_check = check_completion
 
+  call gf_check_elements(db,do_check,ierr)
+  if (ierr /= GF_OK) goto 99
+
   if (do_check) then
     call gf_check_completion(db,nincomplete,ierr)
     if (ierr /= GF_OK) goto 99
@@ -237,6 +240,9 @@
         db%cache%xyz_ielem(:) = 0
         db%cache%xyz_last(:) = 0
       endif
+      ! in z mode the stored elevation is all zeros and never read
+      if (ier == 0 .and. .not. db%use_z) &
+        allocate(db%cache%elev_pool(NGLLX,NGLLY,NGLLZ,db%cache%xyz_capacity),stat=ier)
     endif
   endif
   if (ier /= 0) then
@@ -275,10 +281,6 @@
   ! local parameters
   integer :: i
 
-  if (allocated(db%rspl)) deallocate(db%rspl)
-  if (allocated(db%ellipicity_spline)) deallocate(db%ellipicity_spline)
-  if (allocated(db%ellipicity_spline2)) deallocate(db%ellipicity_spline2)
-  if (allocated(db%ibathy_topo)) deallocate(db%ibathy_topo)
   if (allocated(db%morton)) deallocate(db%morton)
   if (allocated(db%morton_hex)) deallocate(db%morton_hex)
   if (allocated(db%centroid)) deallocate(db%centroid)
@@ -297,10 +299,8 @@
   db%is_open = .false.
   db%open_id = 0
   db%path = ''
-  db%topo_loaded = .false.
   db%nelem = 0
   db%nstations = 0
-  db%nspl = 0
   db%index_source = ''
 
   end subroutine gf_close
@@ -350,8 +350,10 @@
   subroutine gf_read_mesh_info(db,ierr)
 
 ! reads {GFDB}/mesh_info.h5
-
-  use constants, only: EARTH_RHOAV
+!
+! The flavor and the format version come first, each refused with its own
+! message: they say whether the rest of the file means what this reader
+! takes it to mean. A specfem3d_globe database has no flavor attribute.
 
   implicit none
 
@@ -359,9 +361,9 @@
   integer, intent(out) :: ierr
 
   ! local parameters
-  character(len=MAX_STRING_LEN) :: filename
+  character(len=MAX_STRING_LEN) :: filename,msg
   integer(kind=GF_HID) :: fid
-  integer :: ival,ierr2
+  integer :: i,ierr2
 
   filename = trim(db%path)//'/mesh_info.h5'
 
@@ -369,6 +371,31 @@
   if (ierr /= GF_OK) then
     call gf_set_error(ierr,GF_ERR_NO_FILE,'cannot open '//trim(filename))
     return
+  endif
+
+  !--- what kind of database this is ---
+  if (.not. gf_h5_has_attr(fid,'flavor')) then
+    call gf_set_error(ierr,GF_ERR_MISMATCH, &
+      'the database has no flavor attribute; it was not written by SPECFEM3D Cartesian ' // &
+      '(a SPECFEM3D_GLOBE database is read by that package''s own xgf3d)')
+    goto 99
+  endif
+  call gf_h5_read_attr_s(fid,'flavor',db%flavor,ierr)
+  if (ierr /= GF_OK) goto 99
+  ! compared case-insensitively, as the solver does
+  if (.not. gf_same_tag(db%flavor,GF_FLAVOR)) then
+    call gf_set_error(ierr,GF_ERR_MISMATCH, &
+      'the database has flavor "'//trim(db%flavor)//'"; this library reads "'//GF_FLAVOR//'"')
+    goto 99
+  endif
+
+  call gf_h5_read_attr_i(fid,'format_version',db%format_version,ierr)
+  if (ierr /= GF_OK) goto 99
+  if (db%format_version /= GF_FORMAT_VERSION) then
+    write(msg,'(a,i0,a,i0)') 'the database has format version ',db%format_version, &
+                             '; this library reads version ',GF_FORMAT_VERSION
+    call gf_set_error(ierr,GF_ERR_MISMATCH,trim(msg))
+    goto 99
   endif
 
   !--- time axis ---
@@ -382,6 +409,8 @@
   if (ierr /= GF_OK) goto 99
   call gf_h5_read_attr_i(fid,'subsample_step',db%subsample_step,ierr)
   if (ierr /= GF_OK) goto 99
+  call gf_h5_read_attr_d(fid,'gf_min_period',db%gf_min_period,ierr)
+  if (ierr /= GF_OK) goto 99
 
   !--- storage parameters ---
   call gf_h5_read_attr_i(fid,'buffer_size',db%buffer_size,ierr)
@@ -390,93 +419,43 @@
   if (ierr /= GF_OK) goto 99
 
   !--- element discretisation ---
-  ! note: nglly/ngllz were added to the writer after the shipped example
-  !       databases were generated, so fall back to ngllx when absent
+  ! the writer stores ngllx only: NGLLX = NGLLY = NGLLZ in this code
   call gf_h5_read_attr_i(fid,'ngllx',db%ngllx,ierr)
   if (ierr /= GF_OK) goto 99
-
   db%nglly = db%ngllx
   db%ngllz = db%ngllx
-  if (gf_h5_has_attr(fid,'nglly')) then
-    call gf_h5_read_attr_i(fid,'nglly',db%nglly,ierr)
-    if (ierr /= GF_OK) goto 99
-  endif
-  if (gf_h5_has_attr(fid,'ngllz')) then
-    call gf_h5_read_attr_i(fid,'ngllz',db%ngllz,ierr)
-    if (ierr /= GF_OK) goto 99
-  endif
 
-  !--- planet constants ---
+  !--- units: 1.0 in Cartesian ---
   call gf_h5_read_attr_d(fid,'scale_displ',db%scale_displ,ierr)
   if (ierr /= GF_OK) goto 99
-  call gf_h5_read_attr_d(fid,'R_PLANET',db%R_PLANET,ierr)
-  if (ierr /= GF_OK) goto 99
 
-  ! Not written by the current writer; read it if a later one adds it, so
-  ! that the library is not silently Earth-only. Absent, the handle carries
-  ! the build's Earth default rather than a zero, so that everything
-  ! downstream reads one field and no caller has to know which case it is in
-  ! (gf_shared_params.F90 installs it; gf_source.F90 forms scaleM from it).
-  db%rhoav_stored = gf_h5_has_attr(fid,'RHOAV')
-  if (db%rhoav_stored) then
-    call gf_h5_read_attr_d(fid,'RHOAV',db%RHOAV,ierr)
-    if (ierr /= GF_OK) goto 99
-  else
-    db%RHOAV = EARTH_RHOAV
-  endif
-
-  !--- simulation flags ---
-  call gf_read_flag(fid,'TOPOGRAPHY',db%topography,ierr)
-  if (ierr /= GF_OK) goto 99
-  call gf_read_flag(fid,'ELLIPTICITY',db%ellipticity,ierr)
-  if (ierr /= GF_OK) goto 99
-  call gf_read_flag(fid,'rotation',db%rotation,ierr)
+  !--- informational: what the solver ran with ---
+  call gf_h5_read_attr_i(fid,'ngnod',db%ngnod,ierr)
   if (ierr /= GF_OK) goto 99
   call gf_read_flag(fid,'attenuation',db%attenuation,ierr)
   if (ierr /= GF_OK) goto 99
-  call gf_read_flag(fid,'gravity',db%gravity,ierr)
+  call gf_read_flag(fid,'anisotropy',db%anisotropy,ierr)
   if (ierr /= GF_OK) goto 99
 
-  !--- topography grid geometry (the grid itself is loaded lazily) ---
-  if (db%topography) then
-    call gf_h5_read_attr_i(fid,'NX_BATHY',db%NX_BATHY,ierr)
-    if (ierr /= GF_OK) goto 99
-    call gf_h5_read_attr_i(fid,'NY_BATHY',db%NY_BATHY,ierr)
-    if (ierr /= GF_OK) goto 99
-    call gf_h5_read_attr_d(fid,'RESOLUTION_TOPO_FILE',db%RESOLUTION_TOPO_FILE,ierr)
-    if (ierr /= GF_OK) goto 99
+  !--- the coordinate conventions of the source files ---
+  call gf_h5_read_attr_i(fid,'utm_projection_zone',db%utm_zone,ierr)
+  if (ierr /= GF_OK) goto 99
+  call gf_read_flag(fid,'suppress_utm_projection',db%suppress_utm,ierr)
+  if (ierr /= GF_OK) goto 99
+  call gf_read_flag(fid,'use_sources_receivers_z',db%use_z,ierr)
+  if (ierr /= GF_OK) goto 99
 
-    if (.not. gf_h5_has_dset(fid,'ibathy_topo')) then
-      call gf_set_error(ierr,GF_ERR_FORMAT, &
-        'TOPOGRAPHY is set but mesh_info.h5 has no ibathy_topo dataset')
+  !--- the mesh extent, and the scale of the geometric tolerances ---
+  call gf_h5_read_attr_dn(fid,'bbox',6,db%bbox,ierr)
+  if (ierr /= GF_OK) goto 99
+  db%length_scale = 0.d0
+  do i = 1,6
+    if (.not. gf_is_finite(db%bbox(i))) then
+      call gf_set_error(ierr,GF_ERR_FORMAT,'the mesh bounding box (bbox) is not finite')
       goto 99
     endif
-  endif
-
-  !--- ellipticity splines (small: read them now) ---
-  if (db%ellipticity) then
-    call gf_h5_read_attr_i(fid,'nspl',db%nspl,ierr)
-    if (ierr /= GF_OK) goto 99
-
-    if (db%nspl <= 0) then
-      call gf_set_error(ierr,GF_ERR_FORMAT,'ELLIPTICITY is set but nspl <= 0')
-      goto 99
-    endif
-
-    allocate(db%rspl(db%nspl),db%ellipicity_spline(db%nspl), &
-             db%ellipicity_spline2(db%nspl),stat=ival)
-    if (ival /= 0) then
-      call gf_set_error(ierr,GF_ERR_ALLOC,'could not allocate the ellipticity splines')
-      goto 99
-    endif
-
-    call gf_h5_read_1d_d(fid,'rspl',db%nspl,db%rspl,ierr)
-    if (ierr /= GF_OK) goto 99
-    call gf_h5_read_1d_d(fid,'ellipicity_spline',db%nspl,db%ellipicity_spline,ierr)
-    if (ierr /= GF_OK) goto 99
-    call gf_h5_read_1d_d(fid,'ellipicity_spline2',db%nspl,db%ellipicity_spline2,ierr)
-    if (ierr /= GF_OK) goto 99
-  endif
+    db%length_scale = max(db%length_scale,abs(db%bbox(i)))
+  enddo
 
   call gf_h5_file_close(fid,ierr)
   return
@@ -485,6 +464,118 @@
   call gf_h5_file_close(fid,ierr2)
 
   end subroutine gf_read_mesh_info
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  logical function gf_same_tag(a,b)
+
+! true when two string tags are equal, whatever their case
+!
+! The solver compares flavor and medium this way too, so that a writer whose
+! literals were recapitalised still produces readable databases.
+
+  implicit none
+
+  character(len=*), intent(in) :: a,b
+
+  ! local parameters
+  integer :: i,ia,ib
+
+  gf_same_tag = .false.
+  if (len_trim(a) /= len_trim(b)) return
+
+  do i = 1,len_trim(a)
+    ia = iachar(a(i:i))
+    ib = iachar(b(i:i))
+    if (ia >= iachar('A') .and. ia <= iachar('Z')) ia = ia + 32
+    if (ib >= iachar('A') .and. ib <= iachar('Z')) ib = ib + 32
+    if (ia /= ib) return
+  enddo
+
+  gf_same_tag = .true.
+
+  end function gf_same_tag
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_check_elements(db,check_all,ierr)
+
+! refuses a database with an element this library cannot extract from
+!
+! Opens coordinates.h5 of every element, or of the first one only. The
+! medium must be elastic (the strain of an acoustic element's field is not
+! stored), and the surface elevation must be there unless the source files
+! give z directly.
+
+  implicit none
+
+  type(t_gfdb), intent(in) :: db
+  logical, intent(in) :: check_all
+  integer, intent(out) :: ierr
+
+  ! local parameters
+  character(len=MAX_STRING_LEN) :: filename
+  integer(kind=GF_HID) :: fid
+  integer :: ielem,ielem_last,ierr2
+
+  ielem_last = 1
+  if (check_all) ielem_last = db%nelem
+
+  do ielem = 1,ielem_last
+    filename = trim(db%path)//'/elements/'//db%morton_hex(ielem)//'/coordinates.h5'
+    call gf_h5_file_open(filename,fid,ierr)
+    if (ierr /= GF_OK) return
+    call gf_check_element_file(fid,db%use_z,filename,ierr)
+    call gf_h5_file_close(fid,ierr2)
+    if (ierr /= GF_OK) return
+  enddo
+
+  ierr = GF_OK
+
+  end subroutine gf_check_elements
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine gf_check_element_file(fid,use_z,filename,ierr)
+
+! the two refusals of one open coordinates.h5, see gf_check_elements
+
+  implicit none
+
+  integer(kind=GF_HID), intent(in) :: fid
+  logical, intent(in) :: use_z
+  character(len=*), intent(in) :: filename
+  integer, intent(out) :: ierr
+
+  ! local parameters
+  character(len=16) :: medium
+
+  call gf_h5_read_attr_s(fid,'medium',medium,ierr)
+  if (ierr /= GF_OK) return
+
+  if (.not. gf_same_tag(medium,'elastic')) then
+    call gf_set_error(ierr,GF_ERR_MISMATCH, &
+      'the medium of an element is "'//trim(medium)//'", only elastic is supported: '//trim(filename))
+    return
+  endif
+
+  if (.not. use_z) then
+    if (.not. gf_h5_has_dset(fid,'elevation')) then
+      call gf_set_error(ierr,GF_ERR_FORMAT, &
+        'no elevation dataset, which the depth of a source is measured from: '//trim(filename))
+      return
+    endif
+  endif
+
+  ierr = GF_OK
+
+  end subroutine gf_check_element_file
 
 !
 !-------------------------------------------------------------------------------------------------
@@ -610,8 +701,8 @@
 ! Written by Python as little-endian '<Qddd' (gf_build_manifest.py) and by
 ! Fortran stream I/O (green_function_morton.F90); both are native on every
 ! platform this runs on. Rather than assume that, the records are sanity
-! checked after the read: non-dimensional centroids lie inside the unit
-! ball and Morton codes ascend. A byte-swapped or otherwise unreadable file
+! checked after the read: centroids lie inside the mesh bounding box and
+! Morton codes ascend. A byte-swapped or otherwise unreadable file
 ! fails those and we fall through to the text manifest, which cannot be
 ! misread.
 
@@ -866,25 +957,14 @@
 ! was written correctly.
 !
 ! Range, applied only where falling through to another route is possible:
-! each centroid component must satisfy |c| <= RADIUS_MAX. This is what
+! each centroid must lie inside the mesh bounding box of mesh_info.h5, with
+! a margin of 1e-6 of the largest coordinate for round-off. This is what
 ! catches a byte-swapped or otherwise unreadable centroids.bin, or a
 ! manifest.csv whose columns are not what we assume — in both cases we then
 ! read the index from somewhere safer. It is deliberately *not* applied to
 ! the element-directory scan, which has nowhere to fall through to: values
 ! read from HDF5 attributes cannot be misinterpreted the way raw bytes can,
 ! so an unusual-but-legitimate database must not be rejected there.
-!
-! On RADIUS_MAX: centroids are non-dimensionalised by R_PLANET, which is
-! the *mean* radius, so a surface element on an elliptical, topographic
-! planet does exceed 1. Earth's worst case is ellipticity (+1/(3*299.8) =
-! +0.0011 at the equator) plus Everest (+9000/6371000 = +0.0014), so
-! 1.0025 for a surface point and less for an element centroid, which sits
-! half an element below it. Measured over both shipped example databases
-! the largest centroid radius is 0.99963. RADIUS_MAX = 1.05 therefore has
-! roughly twenty times the headroom that is physically reachable, and is
-! already looser than the format's own domain: gf_morton_encode()
-! quantises (c+1)/2 over [0,2^21-1] and *clamps*, so a database with
-! |c| > 1 would have colliding Morton codes regardless of this reader.
 !
 ! Note the order of the tests. This runs on bytes that came straight off
 ! disk and have not been validated by anything, so it must reach no
@@ -901,25 +981,22 @@
   logical, intent(in) :: check_range
 
   ! local parameters
-  double precision, parameter :: RADIUS_MAX = 1.05d0
-  double precision :: r2
+  double precision, parameter :: BBOX_MARGIN = 1.d-6
+  double precision :: margin
   integer :: i,j
 
   gf_index_is_sane = .false.
+
+  margin = BBOX_MARGIN * db%length_scale
 
   do i = 1,n
     do j = 1,3
       if (.not. gf_is_finite(db%centroid(j,i))) return
       if (check_range) then
-        if (abs(db%centroid(j,i)) > RADIUS_MAX) return
+        if (db%centroid(j,i) < db%bbox(2*j-1) - margin) return
+        if (db%centroid(j,i) > db%bbox(2*j) + margin) return
       endif
     enddo
-
-    if (check_range) then
-      ! safe now: every component is finite and bounded by RADIUS_MAX
-      r2 = db%centroid(1,i)**2 + db%centroid(2,i)**2 + db%centroid(3,i)**2
-      if (r2 > RADIUS_MAX*RADIUS_MAX) return
-    endif
 
     if (db%morton(i) < 0) return
     if (i > 1) then
@@ -1065,6 +1142,9 @@
     call gf_h5_read_attr_d(fid,'latitude',db%stations(i)%latitude,ierr)
     if (ierr == GF_OK) call gf_h5_read_attr_d(fid,'longitude',db%stations(i)%longitude,ierr)
     if (ierr == GF_OK) call gf_h5_read_attr_d(fid,'depth',db%stations(i)%depth,ierr)
+    if (ierr == GF_OK) call gf_h5_read_attr_d(fid,'x',db%stations(i)%x,ierr)
+    if (ierr == GF_OK) call gf_h5_read_attr_d(fid,'y',db%stations(i)%y,ierr)
+    if (ierr == GF_OK) call gf_h5_read_attr_d(fid,'z',db%stations(i)%z,ierr)
     if (ierr == GF_OK) call gf_h5_read_attr_d(fid,'hdur',db%stations(i)%hdur,ierr)
     if (ierr == GF_OK) call gf_h5_read_attr_d(fid,'f_cutoff',db%stations(i)%f_cutoff,ierr)
     if (ierr == GF_OK) call gf_h5_read_attr_d(fid,'factor_force_source', &
@@ -1118,7 +1198,7 @@
 ! Anything here that were allowed through as a warning would corrupt memory
 ! or produce a plausible wrong answer further down.
 
-  use constants, only: NGLLX,NGLLY,NGLLZ,NGNOD
+  use constants, only: NGLLX,NGLLY,NGLLZ
 
   implicit none
 
@@ -1140,13 +1220,6 @@
     return
   endif
 
-  ! the element geometry uses the 27 anchor nodes, matching the solver
-  if (NGNOD /= 27) then
-    call gf_set_error(ierr,GF_ERR_MISMATCH, &
-      'this build has NGNOD /= 27; the Green function extraction needs the 27-anchor geometry')
-    return
-  endif
-
   if (db%nstep <= 0 .or. db%nt_subsampled <= 0 .or. db%subsample_step <= 0) then
     call gf_set_error(ierr,GF_ERR_FORMAT,'non-positive nstep / nt_subsampled / subsample_step')
     return
@@ -1163,8 +1236,8 @@
     return
   endif
 
-  if (db%R_PLANET <= 0.d0) then
-    call gf_set_error(ierr,GF_ERR_FORMAT,'non-positive R_PLANET')
+  if (db%bbox(2) <= db%bbox(1) .or. db%bbox(4) <= db%bbox(3) .or. db%bbox(6) <= db%bbox(5)) then
+    call gf_set_error(ierr,GF_ERR_FORMAT,'the mesh bounding box (bbox) is empty')
     return
   endif
 
@@ -1249,78 +1322,7 @@
 !-------------------------------------------------------------------------------------------------
 !
 
-  subroutine gf_load_topo(db,ierr)
-
-! loads the topography grid from mesh_info.h5
-!
-! Deliberately not done by gf_open(): ibathy_topo dominates the 58 MB of
-! mesh_info.h5 and is only needed once a source position actually has to be
-! placed relative to the surface. Calling this twice is a no-op.
-
-  implicit none
-
-  type(t_gfdb), intent(inout) :: db
-  integer, intent(out) :: ierr
-
-  ! local parameters
-  character(len=MAX_STRING_LEN) :: filename
-  integer(kind=GF_HID) :: fid
-  integer :: ndims,ier,ierr2
-  integer(kind=8), dimension(2) :: dims
-
-  ierr = GF_OK
-
-  if (db%topo_loaded) return
-
-  if (.not. db%topography) then
-    call gf_set_error(ierr,GF_ERR_ARG,'this database was written without topography')
-    return
-  endif
-
-  filename = trim(db%path)//'/mesh_info.h5'
-
-  call gf_h5_file_open(filename,fid,ierr)
-  if (ierr /= GF_OK) return
-
-  ndims = 2
-  call gf_h5_dset_dims(fid,'ibathy_topo',ndims,dims,ierr)
-  if (ierr /= GF_OK) then
-    call gf_h5_file_close(fid,ierr2)
-    return
-  endif
-
-  if (ndims /= 2 .or. dims(1) /= int(db%NX_BATHY,kind=8) &
-                 .or. dims(2) /= int(db%NY_BATHY,kind=8)) then
-    call gf_h5_file_close(fid,ierr2)
-    call gf_set_error(ierr,GF_ERR_FORMAT, &
-      'ibathy_topo does not have shape (NX_BATHY,NY_BATHY)')
-    return
-  endif
-
-  allocate(db%ibathy_topo(db%NX_BATHY,db%NY_BATHY),stat=ier)
-  if (ier /= 0) then
-    call gf_h5_file_close(fid,ierr2)
-    call gf_set_error(ierr,GF_ERR_ALLOC,'could not allocate the topography grid')
-    return
-  endif
-
-  call gf_h5_read_2d_i(fid,'ibathy_topo',db%NX_BATHY,db%NY_BATHY,db%ibathy_topo,ierr)
-
-  call gf_h5_file_close(fid,ierr2)
-  if (ierr /= GF_OK) then
-    deallocate(db%ibathy_topo)
-    return
-  endif
-
-  db%topo_loaded = .true.
-
-  end subroutine gf_load_topo
-
-!
-!-------------------------------------------------------------------------------------------------
-!
-
-  subroutine gf_print_info(db,iunit,with_topo)
+  subroutine gf_print_info(db,iunit)
 
 ! prints every number in the handle, one 'key = value' per line
 !
@@ -1330,17 +1332,17 @@
 
   implicit none
 
-  type(t_gfdb), intent(inout) :: db
+  type(t_gfdb), intent(in) :: db
   integer, intent(in) :: iunit
-  logical, intent(in) :: with_topo
 
   ! local parameters
-  integer :: i,ierr
-  double precision :: elevation
+  integer :: i
 
   write(iunit,'(a)') 'database'
   write(iunit,'(a,a)')      '  path                 = ',trim(db%path)
   write(iunit,'(a,a)')      '  element index from   = ',trim(db%index_source)
+  write(iunit,'(a,a)')      '  flavor               = ',trim(db%flavor)
+  write(iunit,'(a,i0)')     '  format_version       = ',db%format_version
   write(iunit,'(a)') ''
 
   write(iunit,'(a)') 'time axis'
@@ -1357,47 +1359,23 @@
   write(iunit,'(a,i0)')     '  neighbor_shells      = ',db%neighbor_shells
   write(iunit,'(a,i0)')     '  buffer_size          = ',db%buffer_size
   write(iunit,'(a,es22.14)') '  scale_displ          = ',db%scale_displ
-  write(iunit,'(a,es22.14)') '  R_PLANET             = ',db%R_PLANET
-  if (db%rhoav_stored) then
-    write(iunit,'(a,es22.14)') '  RHOAV                = ',db%RHOAV
-  else
-    write(iunit,'(a,es22.14,a)') '  RHOAV                = ',db%RHOAV, &
-                                 '  (not stored; the build default)'
-  endif
+  write(iunit,'(a,i0)')     '  ngnod                = ',db%ngnod
+  write(iunit,'(a,es22.14)') '  gf_min_period        = ',db%gf_min_period
+  write(iunit,'(a,2es22.14)') '  x min/max            = ',db%bbox(1),db%bbox(2)
+  write(iunit,'(a,2es22.14)') '  y min/max            = ',db%bbox(3),db%bbox(4)
+  write(iunit,'(a,2es22.14)') '  z min/max            = ',db%bbox(5),db%bbox(6)
   write(iunit,'(a)') ''
 
   write(iunit,'(a)') 'simulation flags'
-  write(iunit,'(a,l1)')     '  TOPOGRAPHY           = ',db%topography
-  write(iunit,'(a,l1)')     '  ELLIPTICITY          = ',db%ellipticity
-  write(iunit,'(a,l1)')     '  ROTATION             = ',db%rotation
   write(iunit,'(a,l1)')     '  ATTENUATION          = ',db%attenuation
-  write(iunit,'(a,l1)')     '  GRAVITY              = ',db%gravity
+  write(iunit,'(a,l1)')     '  ANISOTROPY           = ',db%anisotropy
   write(iunit,'(a)') ''
 
-  if (db%topography) then
-    write(iunit,'(a)') 'topography'
-    write(iunit,'(a,i0)')      '  NX_BATHY             = ',db%NX_BATHY
-    write(iunit,'(a,i0)')      '  NY_BATHY             = ',db%NY_BATHY
-    write(iunit,'(a,es22.14)') '  RESOLUTION_TOPO_FILE = ',db%RESOLUTION_TOPO_FILE
-    if (with_topo) then
-      call gf_load_topo(db,ierr)
-      if (ierr /= GF_OK) then
-        write(iunit,'(a,a)') '  grid                 = NOT LOADED: ',trim(gf_errmsg)
-      else
-        write(iunit,'(a,i0,a,i0)') '  ibathy_topo min/max  = ', &
-          minval(db%ibathy_topo),' / ',maxval(db%ibathy_topo)
-      endif
-    endif
-    write(iunit,'(a)') ''
-  endif
-
-  if (db%ellipticity) then
-    write(iunit,'(a)') 'ellipticity'
-    write(iunit,'(a,i0)')      '  nspl                 = ',db%nspl
-    write(iunit,'(a,es22.14)') '  rspl(1)              = ',db%rspl(1)
-    write(iunit,'(a,es22.14)') '  rspl(nspl)           = ',db%rspl(db%nspl)
-    write(iunit,'(a)') ''
-  endif
+  write(iunit,'(a)') 'source coordinates'
+  write(iunit,'(a,i0)')     '  UTM_PROJECTION_ZONE  = ',db%utm_zone
+  write(iunit,'(a,l1)')     '  SUPPRESS_UTM_PROJECTION = ',db%suppress_utm
+  write(iunit,'(a,l1)')     '  USE_SOURCES_RECEIVERS_Z = ',db%use_z
+  write(iunit,'(a)') ''
 
   write(iunit,'(a)') 'elements'
   write(iunit,'(a,i0)')  '  nelem                = ',db%nelem
@@ -1417,21 +1395,13 @@
     write(iunit,'(a,es22.14)') '    latitude           = ',db%stations(i)%latitude
     write(iunit,'(a,es22.14)') '    longitude          = ',db%stations(i)%longitude
     write(iunit,'(a,es22.14)') '    depth              = ',db%stations(i)%depth
+    write(iunit,'(a,3es22.14)') '    x, y, z            = ',db%stations(i)%x,db%stations(i)%y,db%stations(i)%z
     write(iunit,'(a,es22.14)') '    hdur               = ',db%stations(i)%hdur
     write(iunit,'(a,es22.14)') '    f_cutoff           = ',db%stations(i)%f_cutoff
     write(iunit,'(a,es22.14)') '    factor_force_source= ',db%stations(i)%factor_force_source
     write(iunit,'(a,es22.14)') '    time_shift         = ',db%stations(i)%time_shift
     write(iunit,'(a,i0)')      '    stf samples        = ',size(db%stations(i)%stf)
     write(iunit,'(a,es22.14)') '    stf max            = ',maxval(abs(db%stations(i)%stf))
-
-    ! probing the topography here is not decoration: get_topo_bathy() returns
-    ! plausible garbage rather than an error when the shared_parameters
-    ! bootstrap in gf_shared_params.F90 has the grid geometry wrong, and this
-    ! is the cheapest place to notice
-    if (db%topography .and. with_topo .and. db%topo_loaded) then
-      call gf_topo_elevation(db,db%stations(i)%latitude,db%stations(i)%longitude,elevation)
-      write(iunit,'(a,es22.14,a)') '    surface elevation  = ',elevation,' m'
-    endif
   enddo
 
   end subroutine gf_print_info
@@ -1439,74 +1409,6 @@
 !
 !-------------------------------------------------------------------------------------------------
 !
-
-  subroutine gf_topo_elevation(db,lat,lon,elevation)
-
-! surface elevation at a geographic position, through the solver's own
-! get_topo_bathy() (src/shared/model_topo_bathy.f90)
-
-  implicit none
-
-  type(t_gfdb), intent(in) :: db
-  double precision, intent(in) :: lat,lon
-  double precision, intent(out) :: elevation
-
-  elevation = 0.d0
-  if (.not. db%topo_loaded) return
-
-  call get_topo_bathy(lat,lon,elevation,db%ibathy_topo)
-
-  end subroutine gf_topo_elevation
-
-!
-!-------------------------------------------------------------------------------------------------
-!
-
-  subroutine gf_topo_gradient(db,lat,lon,delev_dlat,delev_dlon)
-
-! the gradient of the surface elevation, in metres per degree
-!
-! get_topo_bathy is a bilinear interpolation of an integer grid whose
-! cells are RESOLUTION_TOPO_FILE/60 degrees (model_topo_bathy.f90:795-846),
-! and a bilinear function is linear along each axis at fixed other
-! coordinate, so a symmetric difference of it with a step inside the cell
-! is its derivative *exactly*. Across a cell edge the same difference is
-! the average of the two slopes, which is what a finite difference through
-! the whole map sees as well. Reusing get_topo_bathy this way keeps its
-! index arithmetic, the longitude wrap and the Berkeley branch in one
-! place. Zero without topography, like gf_topo_elevation.
-!
-! The step is a small fraction of a cell (1/32: 0.002 degrees at 4 arc
-! minutes), far above round-off on integer-metre elevations. Stage 8's
-! partials carry this term because specfem measures depth below the
-! topographic surface, so a move in latitude at fixed depth is also a move
-! in radius by the change in elevation.
-
-  implicit none
-
-  type(t_gfdb), intent(in) :: db
-  double precision, intent(in) :: lat,lon
-  double precision, intent(out) :: delev_dlat,delev_dlon
-
-  ! local parameters
-  double precision :: step,ep,em
-
-  delev_dlat = 0.d0
-  delev_dlon = 0.d0
-  if (.not. db%topo_loaded) return
-  if (db%RESOLUTION_TOPO_FILE <= 0.d0) return
-
-  step = (db%RESOLUTION_TOPO_FILE/60.d0)/32.d0
-
-  call get_topo_bathy(lat + step,lon,ep,db%ibathy_topo)
-  call get_topo_bathy(lat - step,lon,em,db%ibathy_topo)
-  delev_dlat = (ep - em)/(2.d0*step)
-
-  call get_topo_bathy(lat,lon + step,ep,db%ibathy_topo)
-  call get_topo_bathy(lat,lon - step,em,db%ibathy_topo)
-  delev_dlon = (ep - em)/(2.d0*step)
-
-  end subroutine gf_topo_gradient
 
 !
 !-------------------------------------------------------------------------------------------------
