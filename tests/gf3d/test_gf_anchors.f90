@@ -29,33 +29,23 @@
 !---- test_gf_anchors -- the 27-anchor premise, against a real database
 !----
 !---- The whole extraction rests on one geometric claim: that the element
-!---- coordinate map is the tri-quadratic one through 27 anchor nodes. That
-!---- is true because setup/constants.h has USE_GLL = .false., so
-!---- compute_element_properties.f90 applies topography and ellipticity to
-!---- the 27 anchors and re-interpolates the GLL points with shape3D --
-!---- meaning the stored xyz(3,5,5,5) *is* a tri-quadratic sampled at GLL
-!---- points, and the anchors must reproduce all 125 of them.
+!---- coordinate map is the tri-quadratic one through 27 anchor nodes. A mesh
+!---- builds its GLL points from 8 or 27 control nodes with the shape
+!---- functions, so the stored xyz(3,5,5,5) *is* a tri-quadratic (or a
+!---- tri-linear, which is one) sampled at GLL points, and the anchors must
+!---- reproduce all 125 of them.
 !----
-!---- This test checks that against every element of a real database, which
-!---- makes it 125 x nelem independently stored values versus one map. If it
-!---- fails, the database came from a USE_GLL = .true. mesh and the anchor
-!---- route -- coordinates, Jacobian, strain, everything downstream -- is
-!---- invalid.
+!---- This test checks that against every element of a database, which makes
+!---- it 125 x nelem independently stored values versus one map. If it fails,
+!---- the anchor route -- coordinates, Jacobian, strain, everything
+!---- downstream -- is invalid.
 !----
-!---- On the tolerance. The stage plan originally asked for 1e-12. That is
-!---- unreachable and the reason is worth recording: the solver holds
-!---- xstore_crust_mantle as real(CUSTOM_REAL) and the writer copies it
-!---- straight through (green_function_metadata.F90:82,119-121), so with
-!---- CUSTOM_REAL = 4 both the anchors and the values they must reproduce
-!---- carry a float32 rounding. Measured on the shipped examples the residual
-!---- is ~6.2e-8, which is float32 epsilon times the O(0.5) magnitude of a
-!---- non-dimensional coordinate -- about 0.4 m. That is the mesh's own
-!---- precision, shared with the solver, not an error the database adds; and
-!---- since the acceptance criterion for this work is reproducing a forward
-!---- run that used exactly those float32 anchors, matching them is correct.
-!----
-!---- The check keeps its power regardless: a USE_GLL = .true. database
-!---- misses by 1e-3 to 1e-2, four orders above the tolerance.
+!---- On the tolerance. The coordinates are stored as real(CUSTOM_REAL), so
+!---- with CUSTOM_REAL = 4 both the anchors and the values they must
+!---- reproduce carry a float32 rounding: up to 0.25 m at a UTM northing of
+!---- 3.7e6 m. That is the mesh's own precision, shared with the solver, and
+!---- it scales with the size of the coordinates and not of the element, which
+!---- is why the tolerance is relative to db%length_scale.
 !----
 
   program test_gf_anchors
@@ -118,24 +108,23 @@
     stop 1
   endif
 
-  ! the dimensionless value is what 7.test_gf_anchors.sh reads back to
-  ! compare the library against `xgf3d --check-anchors`, in es22.14 so that
-  ! the comparison is not limited by the printed precision
+  ! this value is what 7.test_gf_anchors.sh reads back to compare the
+  ! library against `xgf3d --check-anchors`, in es22.14 so that the
+  ! comparison is not limited by the printed precision; in m
   write(*,'(a,es22.14)') '     worst anchor residual    = ',worst_err
-  write(*,'(a,es22.14)') '     worst residual in metres = ',worst_err*db%R_PLANET
+  write(*,'(a,es22.14)') '     over the length scale    = ',worst_err/db%length_scale
   if (ielem_worst > 0) then
     write(*,'(a,a)')     '     worst element            = ',db%morton_hex(ielem_worst)
   endif
 
   ! The bound is written here rather than taken from the library's
   ! GF_ANCHOR_TOL, so that a change to that constant cannot move the
-  ! assertion with it. float32 epsilon is 1.19e-7 and the coordinates are
-  ! O(1), so a residual far *below* ~1e-8 would mean the database was written
-  ! in double precision (a CUSTOM_REAL = 8 solver), and one far above 1e-7
-  ! would mean the map is not tri-quadratic at all. Both are worth seeing in
-  ! results.log rather than inferring later.
-  call gf_report_true('residual sits at the float32 floor',worst_err < 1.d-6,nfail)
-  if (worst_err < 1.d-10) then
+  ! assertion with it. float32 epsilon is 1.19e-7, so a residual far *below*
+  ! ~1e-8 of the length scale would mean the database was written by a
+  ! CUSTOM_REAL = 8 solver, and one far above 1e-7 that the map is not
+  ! tri-quadratic at all.
+  call gf_report_true('residual sits at the float32 floor',worst_err < 1.d-6*db%length_scale,nfail)
+  if (worst_err < 1.d-10*db%length_scale) then
     write(*,'(a)') '     note: residual well below the float32 floor;'
     write(*,'(a)') '           this database was probably written by a CUSTOM_REAL = 8 solver'
   endif

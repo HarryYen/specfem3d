@@ -68,13 +68,26 @@ if nm ./bin/$var | sed 's/@.*//' | grep -i ' U .*mpi_' >> $testdir/results.log 2
   exit 1
 fi
 
+# the databases gf_open must refuse, one fixture each: option, then a word its
+# message must contain
+refuse=()
+for pair in "noflavor:flavor" "globe:flavor" "version:version" "ngll:NGLL" \
+            "acoustic:elastic" "noelevation:elevation"; do
+  if ! gfdb_make_fixture "${pair%%:*}"; then
+    echo "could not build the ${pair%%:*} fixture" >> $testdir/results.log
+    exit 1
+  fi
+  refuse+=("${pair##*:}" "$FIXTURE_MADE")
+done
+
 # runs test
 echo "run: `date`" >> $testdir/results.log
-./bin/$var "$GFDB" > $testdir/open.log 2>$testdir/error.log
+./bin/$var "$GFDB" "${refuse[@]}" > $testdir/open.log 2>$testdir/error.log
+status=$?
 cat $testdir/open.log >> $testdir/results.log
 
 # checks exit code
-if [[ $? -ne 0 ]]; then
+if [[ $status -ne 0 ]]; then
   echo "test failed"; echo "error log:"; cat $testdir/error.log; echo ""
   exit 1
 fi
@@ -99,8 +112,7 @@ rm -f $testdir/open.log
 #
 # cross-check `xgf3d --info` against h5dump
 #
-# The Stage 1 acceptance criterion is that the inspector prints what is
-# actually in the file, so the oracle is the file itself, read by a tool
+# The inspector must print what is actually in the file, so the oracle is the file itself, read by a tool
 # that shares no code with ours.
 #
 ###################################################
@@ -120,7 +132,8 @@ if command -v h5dump > /dev/null 2>&1; then
   # compares the integer attributes, which h5dump prints unambiguously
   for pair in "nstep:nstep" "nt_subsampled:nt_subsampled" \
               "subsample_step:subsample_step" "ngllx:ngll" \
-              "NX_BATHY:NX_BATHY" "NY_BATHY:NY_BATHY" "nspl:nspl"; do
+              "ngnod:ngnod" "format_version:format_version" \
+              "utm_projection_zone:UTM_PROJECTION_ZONE"; do
     attr="${pair%%:*}"
     key="${pair##*:}"
 

@@ -203,11 +203,6 @@
   call gf_validate(db,ierr)
   if (ierr /= GF_OK) goto 99
 
-  ! the reused src/shared/ routines read module state that nothing else
-  ! initialises in a standalone program
-  call gf_init_shared_params(db,ierr)
-  if (ierr /= GF_OK) goto 99
-
   do_check = .true.
   if (present(check_completion)) do_check = check_completion
 
@@ -218,6 +213,12 @@
     call gf_check_completion(db,nincomplete,ierr)
     if (ierr /= GF_OK) goto 99
   endif
+
+  ! the reused src/shared/ routines read module state that nothing else
+  ! initialises in a standalone program. After every refusal above: a database that
+  ! is refused must not have configured the process for itself.
+  call gf_init_shared_params(db,ierr)
+  if (ierr /= GF_OK) goto 99
 
   ! last, so that no failure above has a cache to leak. The slots are
   ! small; what they hold is allocated by the extraction that fills them.

@@ -9,7 +9,9 @@
 # relocation differences through the public routines -- finite differences
 # as the validation of the analytic derivative, not as a product.
 #
-# Runs on the fixture database, or on $GF3D_TEST_GFDB (see gfdb_env.bash).
+# Runs on the fixture database, or on $GF3D_TEST_GFDB (see gfdb_env.bash). On
+# the fixture also with a surface that is not planar, with source files in
+# mesh coordinates, and with sources given by z.
 #
 ###################################################
 
@@ -68,23 +70,45 @@ if nm ./bin/$var | sed 's/@.*//' | grep -i ' U .*mpi_' >> $testdir/results.log 2
   exit 1
 fi
 
-# runs test
-echo "run: `date`" >> $testdir/results.log
-./bin/$var "$GFDB" "$CMT" >> $testdir/results.log 2>$testdir/error.log
-
-# checks exit code
-if [[ $? -ne 0 ]]; then
-  echo "test failed"; echo "error log:"; cat $testdir/error.log; echo ""
-  exit 1
+variants=("$GFDB" "$CMT")
+if [ -n "$FIXTURE_DIR" ]; then
+  for option in bump xy "xy z"; do
+    if ! gfdb_make_fixture $option; then
+      echo "could not build the $option fixture" >> $testdir/results.log
+      exit 1
+    fi
+    variants+=("$FIXTURE_MADE" "`dirname "$FIXTURE_MADE"`/CMTSOLUTION")
+  done
 fi
 
-# checks error output (note: fortran stop returns with a zero-exit code)
-if [[ -s $testdir/error.log ]]; then
-  echo "returned ERROR output:" >> $testdir/results.log
-  cat $testdir/error.log >> $testdir/results.log
-  exit 1
-fi
-rm -f $testdir/error.log
+for (( i=0; i<${#variants[@]}; i+=2 )); do
+  # runs test
+  echo "run: `date`" >> $testdir/results.log
+  ./bin/$var "${variants[$i]}" "${variants[$((i+1))]}" > $testdir/partials.log 2>$testdir/error.log
+  status=$?
+  cat $testdir/partials.log >> $testdir/results.log
+
+  # checks exit code
+  if [[ $status -ne 0 ]]; then
+    echo "test failed"; echo "error log:"; cat $testdir/error.log; echo ""
+    exit 1
+  fi
+
+  # checks error output (note: fortran stop returns with a zero-exit code)
+  if [[ -s $testdir/error.log ]]; then
+    echo "returned ERROR output:" >> $testdir/results.log
+    cat $testdir/error.log >> $testdir/results.log
+    exit 1
+  fi
+  rm -f $testdir/error.log
+
+  # on the fixture every position partial must have been compared
+  if [ -n "$FIXTURE_DIR" ] && ! grep -q ' 3 of 3 position parameters' $testdir/partials.log; then
+    echo "not all three position partials were compared, please check..." >> $testdir/results.log
+    exit 1
+  fi
+  rm -f $testdir/partials.log
+done
 
 #cleanup
 rm -f bin/$var

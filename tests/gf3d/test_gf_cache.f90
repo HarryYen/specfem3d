@@ -42,8 +42,8 @@
 !---- stations computed over threads are the serial numbers, bit for bit.
 !----
 !---- Elements A, B and C are found by walking north from the CMTSOLUTION,
-!---- as test_gf3d_ext does, so this runs on the fixture (three elements, 8
-!---- degrees apart) and on a real $GF3D_TEST_GFDB alike.
+!---- as test_gf3d_ext does, so this runs on the fixture (three 2 km elements
+!---- along y) and on a real $GF3D_TEST_GFDB alike.
 !----
 
   program test_gf_cache
@@ -60,8 +60,9 @@
 
   implicit none
 
-  ! the northward walk that finds the next element
-  double precision, parameter :: WALK_STEP = 0.25d0
+  ! the northward walk that finds the next element, about 450 m a step: in
+  ! degrees, or in m when the source files are in mesh coordinates
+  double precision, parameter :: WALK_STEP_DEG = 4.d-3, WALK_STEP_M = 450.d0
   integer, parameter :: WALK_MAX = 80
 
   ! threads for section 9, in an OpenMP build
@@ -554,8 +555,8 @@
   lat_to = lat_from
   ielem_to = 0
   do iw = 1,WALK_MAX
-    lat_to = lat_from + dble(iw)*WALK_STEP
-    if (lat_to > 90.d0) exit
+    lat_to = lat_from + dble(iw)*merge(WALK_STEP_M,WALK_STEP_DEG,db%suppress_utm)
+    if (.not. db%suppress_utm .and. lat_to > 89.d0) exit
     call gf_locate_source(db,lat_to,src%longitude,src%depth,l,ier)
     if (ier /= GF_OK) cycle
     if (l%ielem /= ielem_from) then

@@ -1,20 +1,11 @@
 #!/bin/bash
 ###################################################
 #
-# The moment-tensor amplitude pin, against the solver's own numbers.
+# Runs test_gf_cmt: the amplitude of the moment tensor, from the dyne-cm text
+# of the CMTSOLUTION through the solver's reader to the mesh-frame tensor.
 #
-# OUTPUT_FILES/output_solver.txt records the scalar moment and moment
-# magnitude specfem computed for this very CMTSOLUTION, at full double
-# precision. They are extracted here and passed to the test, which
-# reproduces them through get_cmt + scaleM.
-#
-# Needs, for one example:
-#   <example>/GFDB/mesh_info.h5
-#   <example>/validation_data/CMTSOLUTION
-#   <example>/forward_cmt/OUTPUT_FILES/output_solver.txt
-#
-# forward_cmt/ is gitignored, so this skips cleanly on a fresh checkout and
-# in CI, like its siblings. Override the example with $GF3D_TEST_EXAMPLE.
+# The solver's own M0, Mw, hdur and tshift for that CMTSOLUTION are compared
+# as well when $GF3D_TEST_REFERENCE has them.
 #
 ###################################################
 

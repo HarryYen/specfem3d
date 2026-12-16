@@ -26,30 +26,17 @@
 !=====================================================================
 
 !----
-!---- test_gf_cmt -- the moment-tensor amplitude, against the solver
+!---- test_gf_cmt -- the moment-tensor amplitude
 !----
 !---- This is the amplitude pin. A pure scale error is invisible in waveform
 !---- shape and fatal for a moment inversion, so it must not be able to hide
-!---- behind a shape-only comparison -- and the whole chain from CMTSOLUTION
-!---- dyne-cm through scaleM to a non-dimensional moment tensor is exactly
-!---- the kind of thing that goes wrong by a constant.
+!---- behind a shape-only comparison.
 !----
-!---- **The oracle is specfem itself**, in two independent senses:
-!----
-!---- 1. OUTPUT_FILES/output_solver.txt records the scalar moment and moment
-!----    magnitude the solver computed for this very CMTSOLUTION, at full
-!----    double precision. Our source, read through get_cmt and
-!----    non-dimensionalised by scaleM, must reproduce them.
-!---- 2. get_cmt_scalar_moment() is the solver's own routine and multiplies
-!----    scaleM back in. Feeding it our moment tensor closes the loop on the
-!----    non-dimensionalisation without this test hard-coding a single
-!----    constant of its own.
-!----
-!---- The Euclidean norm of a symmetric tensor is invariant under rotation
-!---- (get_cmt.f90 says so where it notes the routine accepts either the
-!---- spherical or the Cartesian components), which gives a third assertion
-!---- for free: gf_rotate_moment_tensor must not change M0. That pins the
-!---- rotation against a specfem routine rather than against a re-derivation.
+!---- Three things carry the amplitude: the file's own dyne-cm text, read here
+!---- by a plain text scan; the solver's get_cmt, which returns N.m; and the
+!---- solver's get_cmt_scalar_moment, which returns dyne-cm. They have to
+!---- agree. And the Euclidean norm of a symmetric tensor is invariant under
+!---- rotation, so gf_rotate_moment_tensor must not change M0.
 !----
 !---- usage:
 !----   test_gf_cmt <GFDB> <CMTSOLUTION> [<M0_ref> <Mw_ref> <hdur_ref> <tshift_ref>]
@@ -78,9 +65,10 @@
   double precision, dimension(NDIM,NDIM) :: m_cart
   double precision :: m0_ref,mw_ref,hdur_ref,tshift_ref
   logical :: have_reference
-  double precision :: m0,mw,m0_cart,mrr_file
+  double precision :: m0,mw,m0_cart,mrr_file,m0_file
   character(len=MAX_STRING_LEN) :: field
-  integer :: nfail,ierr,nargs
+  integer :: nfail,ierr,nargs,i
+  character(len=4), dimension(6), parameter :: NAMES = (/ 'Mrr:','Mtt:','Mpp:','Mrt:','Mrp:','Mtp:' /)
 
   double precision, external :: get_cmt_scalar_moment
   double precision, external :: get_cmt_moment_magnitude
@@ -130,9 +118,9 @@
   !--------------------------------------------------------------------
   ! 1. reading the source
   !
-  ! get_cmt is reused rather than re-implemented precisely so that scaleM
-  ! comes from the solver; these assertions check that the reuse is wired
-  ! up, including the two semantics that live outside the reader.
+  ! get_cmt is reused rather than re-implemented; these assertions check
+  ! that the reuse is wired up, including the two semantics that live
+  ! outside the reader.
   !--------------------------------------------------------------------
 
   call gf_read_source(db,cmtfile,src,ierr)
@@ -146,7 +134,7 @@
   call gf_report_true('detected as a moment tensor       ',src%source_type == GF_SRC_CMT,nfail)
 
   ! get_cmt returns the raw *triangle* half duration; the /1.628 conversion
-  ! to a Gaussian width is the caller's, and is Stage 5's
+  ! to a Gaussian width is the caller's
   if (have_reference) call gf_report('half duration vs output_solver    ', &
                  abs(src%hdur - hdur_ref),1.d-12,nfail)
 
@@ -160,10 +148,9 @@
   call gf_report_true('origin time shift is non-zero     ', &
                       abs(src%min_tshift_src_original) > 0.d0,nfail)
 
-  ! the two header fields gf_source adds to what get_cmt returns, against
-  ! the file's own text: scale_moment must undo get_cmt's division (the
-  ! partials of Stage 6 are per dyne-cm), and the event name is read past
-  ! by get_cmt altogether (Stage 10's KEVNM)
+  ! the two fields gf_source adds to what get_cmt returns, against the
+  ! file's own text: scale_moment must undo get_cmt's conversion to N.m (the
+  ! partials are per dyne-cm), and get_cmt reads past the event name
   call read_cmt_field(cmtfile,'Mrr:',field)
   read(field,*,iostat=ierr) mrr_file
   call gf_report_true('Mrr read from the file text       ',ierr == 0 .and. mrr_file /= 0.d0,nfail)
@@ -175,11 +162,10 @@
                       len_trim(field) > 0 .and. trim(src%event_name) == trim(field),nfail)
 
   !--------------------------------------------------------------------
-  ! 2. the amplitude, against the solver's own numbers
+  ! 2. the amplitude
   !
-  ! get_cmt_scalar_moment multiplies scaleM back in, so this is a closed
-  ! loop over the non-dimensionalisation: a wrong scaleM anywhere shows up
-  ! immediately, and no constant is hard-coded here.
+  ! M0 = sqrt(SUM_ij M_ij^2 / 2) of the file's text, against the solver's own
+  ! routine on the tensor the reader returned
   !--------------------------------------------------------------------
 
   m0 = get_cmt_scalar_moment(src%moment_tensor(1),src%moment_tensor(2), &
@@ -187,6 +173,17 @@
                              src%moment_tensor(5),src%moment_tensor(6))
 
   write(*,'(a,es24.16)') '     our M0                  = ',m0
+
+  m0_file = 0.d0
+  do i = 1,6
+    call read_cmt_field(cmtfile,NAMES(i),field)
+    read(field,*,iostat=ierr) mrr_file
+    call gf_report_true(NAMES(i)//' read from the file text      ',ierr == 0,nfail)
+    if (i <= 3) m0_file = m0_file + 0.5d0*mrr_file**2
+    if (i > 3) m0_file = m0_file + mrr_file**2
+  enddo
+  m0_file = sqrt(m0_file)
+  call gf_report('M0 vs the file''s text, dyne-cm    ',abs(m0 - m0_file)/m0_file,1.d-12,nfail)
 
   if (have_reference) call gf_report('scalar moment M0 vs the solver    ', &
                  abs(m0 - m0_ref)/abs(m0_ref),1.d-12,nfail)
@@ -199,23 +196,18 @@
                  abs(mw - mw_ref)/abs(mw_ref),1.d-12,nfail)
 
   !--------------------------------------------------------------------
-  ! 3. the spherical-to-Cartesian rotation preserves M0
+  ! 3. the map from (r,t,p) to mesh directions preserves M0 and the trace
   !
-  ! The Euclidean norm of a symmetric tensor is rotation invariant, so
-  ! feeding the rotated components to the same solver routine must give the
-  ! same M0. A sign slip in any one of the six expanded expressions in
-  ! gf_rotate_moment_tensor changes the norm and fails here.
-  !
-  ! The source has to be located first, because the rotation is about the
-  ! source's own geocentric colatitude and longitude -- which is itself the
-  ! quantity test_gf_locate pinned against output_solver.txt.
+  ! A sign slip in one of its six expressions does not change the norm; the
+  ! signs are test_gf_strain's (4.) and the validation's. A component taken
+  ! twice, or lost, does.
   !--------------------------------------------------------------------
 
   call gf_locate_source(db,src%latitude,src%longitude,src%depth,loc,ierr)
   call gf_report_true('source located                    ',ierr == GF_OK,nfail)
 
   if (ierr == GF_OK) then
-    call gf_rotate_moment_tensor(loc%theta,loc%phi,src%moment_tensor,m_cart)
+    call gf_rotate_moment_tensor(0.d0,0.d0,src%moment_tensor,m_cart)
 
     m0_cart = get_cmt_scalar_moment(m_cart(1,1),m_cart(2,2),m_cart(3,3), &
                                     m_cart(1,2),m_cart(1,3),m_cart(2,3))

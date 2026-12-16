@@ -26,13 +26,17 @@
 !=====================================================================
 
 !----
-!---- test_gf_partials_db -- the partial derivatives on a real database
+!---- test_gf_partials_db -- the partial derivatives on a database
 !----
-!---- Stage 7 as the plan finally has it: finite differences are the
-!---- *validation* of the analytic derivative, not a product. This driver
-!---- perturbs the source through the public locate-and-extract routines
-!---- and compares Richardson-extrapolated central differences with gf_seis's
-!---- analytic partials. Nothing FD-shaped exists in the library.
+!---- Finite differences are the *validation* of the analytic derivative, not
+!---- a product. This driver perturbs the source through the public
+!---- locate-and-extract routines and compares Richardson-extrapolated
+!---- central differences with gf_seis's analytic partials. Nothing FD-shaped
+!---- exists in the library.
+!----
+!---- The differences are taken at fixed depth below the surface, as a
+!---- relocation would: on the fixture's sloping surface a position partial
+!---- without its surface-slope term fails here.
 !----
 !---- What is asserted:
 !----
@@ -40,7 +44,7 @@
 !----      its seismograms alone (kind 0) -- bitwise under a value-safe FP
 !----      model, because both contract the same block with the same weight
 !----      vector and convert it the same way, and the kind 0 seismogram is
-!----      what the comparison gate in EXAMPLES/ rests on;
+!----      what the validation in EXAMPLES/ rests on;
 !----   2. linearity on real data: SUM_v M_v dp(v) with the CMTSOLUTION's own
 !----      dyne-cm reproduces the seismogram (asserted in section 5, against
 !----      the size of the terms summed);
@@ -52,15 +56,11 @@
 !----      Richardson combination of the two finest steps against the analytic
 !----      value at 1e-6. Both routes differentiate the same interpolant built
 !----      from the same float32 nodes, so the float32 noise does not limit
-!----      their agreement; measured on the shipped examples it is ~1e-10.
-!----      Three things are checked per perturbed position and reported when
-!----      they bite, because each makes the comparison meaningless rather
-!----      than wrong: a relocation into a *neighboring* element (the
-!----      interpolant is only C0 across faces), a position outside the
-!----      database, and a stencil straddling a topography cell edge (the
-!----      elevation is bilinear per cell, so its gradient jumps there; the
-!----      steps are chosen well inside a 4-arc-minute cell and the check is
-!----      that the elevation is linear over the stencil).
+!----      their agreement. Two things are checked per perturbed position and
+!----      reported when they bite, because each makes the comparison
+!----      meaningless rather than wrong: a relocation into a *neighboring*
+!----      element (the interpolant is only C0 across faces), and a position
+!----      outside the database.
 !----
 !----   5. the weights (gf_seis_weights): every station's element block,
 !----      contracted with the seismogram's weight vector and with each of
@@ -75,15 +75,14 @@
 !----      kind 0 and 1 must give kind 2's weights, and wrong requests are
 !----      refused.
 !----
-!---- Needs a built example (GFDB with a validation CMTSOLUTION); one
-!---- station is enough for the sweep, every station for the rest.
+!---- One station is enough for the sweep, every station for the rest.
 !----
 
   program test_gf_partials_db
 
   use gf_par, only: t_gfdb,t_gf_source,t_gf_location,t_gf_taxis,t_gf_stf, &
                     gf_errmsg,gf_error_string,GF_OK,GF_ERR_ARG,GF_NCOMP,GF_SRC_CMT
-  use gf_database, only: gf_open,gf_close,gf_topo_elevation
+  use gf_database, only: gf_open,gf_close
   use gf_locate, only: gf_locate_source,gf_locate_release
   use gf_source, only: gf_read_source
   use gf_seismograms, only: gf_seis_plan,gf_seis,gf_seis_weights,gf_seis_station_scale
@@ -100,12 +99,12 @@
 
   implicit none
 
-  ! the step sweep: degrees for lat/lon, km for depth. 4e-3 degrees is 6 %
-  ! of a 4-arc-minute topography cell; the stencil stays inside one cell
-  ! for most sources, and the elevation check below says when it does not.
+  ! the step sweep, 44 m to 5.5 m horizontally and 40 m to 5 m in depth: in
+  ! the source file's units, which depend on the database's conventions
   integer, parameter :: NH = 4
-  double precision, dimension(NH), parameter :: H_DEG = (/ 4.d-3, 2.d-3, 1.d-3, 5.d-4 /)
-  double precision, dimension(NH), parameter :: H_KM  = (/ 1.d-1, 5.d-2, 2.5d-2, 1.25d-2 /)
+  double precision, dimension(NH), parameter :: H_DEG = (/ 4.d-4, 2.d-4, 1.d-4, 5.d-5 /)
+  double precision, dimension(NH), parameter :: H_KM  = (/ 4.d-2, 2.d-2, 1.d-2, 5.d-3 /)
+  double precision, dimension(NH), parameter :: H_M   = (/ 4.d1, 2.d1, 1.d1, 5.d0 /)
 
   character(len=MAX_STRING_LEN) :: dbpath,cmtfile
   type(t_gfdb) :: db
@@ -121,9 +120,9 @@
   ! calls below pass a zero-sized one
   double precision, dimension(:,:,:,:), allocatable :: dp_none
   double precision, dimension(6) :: m_dynecm
-  double precision :: worst,ref,err_h(NH),ratio,rich,elev_p,elev_m,elev_0,dt_sub,h,s0,worst_bit,t0
+  double precision :: worst,ref,err_h(NH),ratio,rich,dt_sub,h,s0,worst_bit,t0
   integer :: nfail,ierr,nargs,ndp,ista,icomp,it,nt,ip,ih,v,nbad,ista_sweep,ncount
-  logical :: same_elem,in_db,in_cell
+  logical :: same_elem,in_db
   character(len=8) :: pname
   ! section 5
   integer, parameter :: NW = GF_NW_MT + GF_NW_LOC
@@ -181,6 +180,8 @@
     call gf_close(db)
     stop 1
   endif
+  write(*,'(a,l1,a,l1)') '  SUPPRESS_UTM_PROJECTION = ',db%suppress_utm, &
+                         ', USE_SOURCES_RECEIVERS_Z = ',db%use_z
   write(*,'(a,a,a,3f10.5)') '  element ',loc%morton_hex,'  xi,eta,gamma = ',loc%xi,loc%eta,loc%gamma
 
   call gf_default_t0(src,t0,ierr)
@@ -291,8 +292,7 @@
   ! 4. the centroid partials against relocation differences
   !
   ! One station, the first; every perturbed position is checked for the
-  ! same element, for being inside the database, and for a linear
-  ! elevation over the stencil.
+  ! same element and for being inside the database.
   !--------------------------------------------------------------------
 
   write(*,'(a)') '4. centroid position: FD by relocation'
@@ -303,11 +303,10 @@
     pname = GF_DP_NAME(GF_DP_LAT+ip-1)
     same_elem = .true.
     in_db = .true.
-    in_cell = .true.
 
     do ih = 1,NH
-      h = H_DEG(ih)
-      if (ip == 3) h = H_KM(ih)
+      h = merge(H_M(ih),H_DEG(ih),db%suppress_utm)
+      if (ip == 3) h = merge(H_M(ih),H_KM(ih),db%use_z)
 
       ! + h
       srcp = src
@@ -319,7 +318,6 @@
       endif
       if (locp%ielem /= loc%ielem) same_elem = .false.
       call gf_seis(db,srcp,locp,tax,stf,0,0,fp,dp_none,t,onsetp,ierr)
-      if (db%topography) call gf_topo_elevation(db,srcp%latitude,srcp%longitude,elev_p)
 
       ! - h
       srcp = src
@@ -331,14 +329,6 @@
       endif
       if (locp%ielem /= loc%ielem) same_elem = .false.
       call gf_seis(db,srcp,locp,tax,stf,0,0,fm,dp_none,t,onsetp,ierr)
-      if (db%topography) call gf_topo_elevation(db,srcp%latitude,srcp%longitude,elev_m)
-
-      ! a linear elevation over the stencil: the bilinear interpolant's
-      ! second difference is zero inside a cell
-      if (db%topography .and. ip < 3) then
-        call gf_topo_elevation(db,src%latitude,src%longitude,elev_0)
-        if (abs(elev_p + elev_m - 2.d0*elev_0) > 1.d-6*max(1.d0,abs(elev_0))) in_cell = .false.
-      endif
 
       do it = 1,nt
         do icomp = 1,GF_NCOMP
@@ -353,8 +343,6 @@
     endif
     if (.not. same_elem) write(*,'(a,a,a)') '     ',trim(pname), &
       ': a perturbed position relocated into a neighboring element (C0 face): reported, not asserted'
-    if (.not. in_cell) write(*,'(a,a,a)') '     ',trim(pname), &
-      ': the stencil straddles a topography cell edge: reported, not asserted'
 
     ! the error of each step against the analytic value, and its order
     ref = maxval(abs(dp(GF_DP_LAT+ip-1,ista_sweep,:,:)))
@@ -373,7 +361,7 @@
     write(*,'(a,a,a,4es10.3,a,f6.2,a,es10.3)') '     ',trim(pname),': FD error per step ',err_h, &
                                                '  ratio(h1/h2) ',ratio,'  Richardson ',rich
 
-    if (same_elem .and. in_cell) then
+    if (same_elem) then
 
       ! The convergence ratio is only a statement about truncation while
       ! truncation is what is being measured. Once the finite difference has
@@ -383,11 +371,9 @@
       ! ratio is claimed only when the coarsest step is well clear of the
       ! floor, estimated as the smallest error in the sweep.
       !
-      ! Both cases are real. On the shipped example all three parameters are
-      ! truncation-dominated. On a field smooth enough that the third
-      ! derivative along one direction is small -- the synthetic fixture's
-      ! depth direction, for instance -- that parameter is noise-limited from
-      ! the coarsest step onwards.
+      ! On a field smooth enough that the third derivative along one
+      ! direction is small, that parameter is noise-limited from the coarsest
+      ! step onwards.
       !
       ! The Richardson value is asserted either way: it compares the
       ! extrapolated derivative against the analytic one, which is the
@@ -407,12 +393,10 @@
     endif
   enddo
 
-  ! How many of the three qualify is a property of this database's element
-  ! size and topography grid, not of the library: on a coarser mesh a 0.01
-  ! degree step stays inside one element for all three, on a finer one for
-  ! none. Each parameter that did qualify was asserted above; the count is
-  ! reported so that a run comparing nothing is visible in the log.
-  write(*,'(a,i0,a)') '     ',ncount,' of 3 position parameters stayed in-element and in-cell'
+  ! Each parameter that stayed in its element was asserted above; the count
+  ! is reported so that a run comparing nothing is visible in the log, and
+  ! asserted by the runner on the fixture, where it must be all three.
+  write(*,'(a,i0,a)') '     ',ncount,' of 3 position parameters stayed in-element'
 
   !--------------------------------------------------------------------
   ! 5. the weights: the block contracted, then converted

@@ -4,9 +4,7 @@
 # Runs test_gf_anchors against a Green function database, and cross-checks it
 # against `xgf3d --check-anchors`.
 #
-# The database comes from gfdb_env.bash. Note the synthetic fixture is affine,
-# so its anchor residual is the float32 storage floor rather than a real
-# mesh's -- the assertion is the same 1e-6 either way.
+# The database comes from gfdb_env.bash.
 #
 ###################################################
 
@@ -105,7 +103,7 @@ if [[ $? -ne 0 ]] || [[ -s $testdir/error.log ]]; then
 fi
 rm -f $testdir/error.log
 
-ref=`grep -E "^ +worst residual +=" $testdir/anchors.log | sed 's/.*= *//'`
+ref=`grep -E "^ +worst residual, m +=" $testdir/anchors.log | sed 's/.*= *//'`
 got=`grep -E "^ +worst anchor residual +=" $testdir/results.log | tail -1 | sed 's/.*= *//'`
 
 if [ -z "$ref" ] || [ -z "$got" ]; then

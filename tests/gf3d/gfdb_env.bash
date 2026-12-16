@@ -9,34 +9,20 @@
 # error, and the whole gf3d directory then fails. The guard below is the
 # second line of defence in case that convention ever changes.
 #
-# This exists so that nothing in tests/gf3d/ knows about EXAMPLES/. The
-# example databases are gitignored products of a solver run -- 786 MB and
-# 905 MB -- so a test that reaches into that directory is a test that runs on
-# one developer's machine and nowhere else. Instead:
+# This exists so that nothing in tests/gf3d/ needs a solver run:
 #
-#   GF3D_TEST_GFDB        a database to use. Unset: build a synthetic fixture
-#                         (make_fixture_db) into a temporary directory, which
-#                         is what makes this tier run on a bare checkout.
-#   GF3D_TEST_REFERENCE   solver reference values for that database, in the
-#                         format of REF_DATA/reference_regional.txt. Unset,
-#                         the assertions that compare against a solver run are
-#                         reported as not exercised rather than skipped
-#                         wholesale -- the rest of each test still runs.
-#
-#                         The fixture deliberately supplies none. Its geometry
-#                         is chosen by this suite, so an "expected" position
-#                         computed here would be this suite's own arithmetic
-#                         checked against itself. testing.md's coverage table
-#                         puts geographic->Cartesian in the "pinned only by
-#                         the forward run" column and that stays true: the
-#                         solver is the only oracle for it.
-#   GF3D_TEST_FORWARD_SAC a forward run's *.sem.sac directory (9c only; no
-#                         fixture can stand in for the solver's own output).
-#   GF3D_PYTHON           interpreter for the Python-dependent runners. 9f
-#                         needs numpy, 9c also obspy, scipy and h5py:
-#                         `uv sync --group test --project
-#                         utils/green_function` builds one at
-#                         utils/green_function/.venv/bin/python.
+#   GF3D_TEST_GFDB        a database to use, with GF3D_TEST_CMT and
+#                         GF3D_TEST_FORCE, a CMTSOLUTION and a FORCESOLUTION
+#                         at a position inside it. Unset: build a synthetic
+#                         fixture (make_fixture_db) into a temporary
+#                         directory, which is what makes this tier run on a
+#                         bare checkout. The fixture brings its own sources.
+#   GF3D_TEST_REFERENCE   reference values for that database, "key value" per
+#                         line: x, y, z (m) and xi, eta, gamma of the source.
+#                         Unset, the assertions that need them are reported as
+#                         not exercised rather than skipped wholesale -- the
+#                         rest of each test still runs. The fixture has its
+#                         own, from its closed-form geometry.
 #   GF3D_FIXTURE_CHUNKED  =1 makes the fixture's displacement datasets chunked
 #                         as the solver's writer chunks them, rather than
 #                         contiguous (see make_fixture_db.f90). The contiguous
@@ -49,7 +35,7 @@
 #                         cannot silently go unrun again.
 #
 # Exports: GFDB, CMT, FORCE, REFERENCE, FIXTURE_DIR (empty unless we made one).
-# Defines gfdb_make_fixture [chunked], for a runner that needs another fixture,
+# Defines gfdb_make_fixture [option ...], for a runner that needs another fixture,
 # and gfdb_extra_variants (below).
 # Returns non-zero when it cannot produce a database, so the caller keeps its
 # own "skipped: ...; exit 0" idiom rather than exiting from inside a source.
@@ -62,16 +48,16 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
   exit 0
 fi
 
-# the source files are test data, not example data
-CMT="$testdir/REF_DATA/CMTSOLUTION"
-FORCE="$testdir/REF_DATA/FORCESOLUTION"
-
+# the fixture sets these to its own below
+CMT="${GF3D_TEST_CMT:-}"
+FORCE="${GF3D_TEST_FORCE:-}"
 REFERENCE="${GF3D_TEST_REFERENCE:-}"
 FIXTURE_DIR=""
 FIXTURE_DIRS=()
 GFDB=""
 
-# gfdb_make_fixture [chunked] -> FIXTURE_MADE, the GFDB of a new fixture.
+# gfdb_make_fixture [option ...] -> FIXTURE_MADE, the GFDB of a new fixture;
+# the options are make_fixture_db's.
 # Every fixture made goes on the FIXTURE_DIRS array, which the EXIT trap
 # below removes; an array, so that a $TMPDIR with a space in it cannot split
 # an rm -rf argument in two.
@@ -80,7 +66,7 @@ GFDB=""
 gfdb_make_fixture() {
   local d
   FIXTURE_MADE=""
-  # Small (~7 MB) and affine, so gf_open, gf_locate_source, the anchor guard
+  # Small (~42 MB) and affine, so gf_open, gf_locate_source, the anchor guard
   # and extraction all run; only the solver comparisons sit out. Rebuilt when
   # its source is newer, so that a runner started on its own does not test
   # yesterday's fixture.
@@ -93,7 +79,7 @@ gfdb_make_fixture() {
   fi
   d=`mktemp -d "${TMPDIR:-/tmp}/gf3d_fixture.XXXXXX"` || return 1
   FIXTURE_DIRS+=("$d")
-  if ! ./bin/make_fixture_db "$d" $1 >> $testdir/results.log 2>&1; then
+  if ! ./bin/make_fixture_db "$d" "$@" >> $testdir/results.log 2>&1; then
     echo "make_fixture_db failed" >> $testdir/results.log
     return 1
   fi
@@ -130,7 +116,7 @@ gfdb_cleanup() {
   return 0
 }
 
-# Installed here rather than left to each runner: a fixture is a few megabytes
+# Installed here rather than left to each runner: a fixture is tens of megabytes
 # in $TMPDIR and every runner has half a dozen exit paths, so relying on each
 # of them to remember is relying on the one that does not. Sourced, so this
 # trap belongs to the runner's own shell. Installed before the first fixture
@@ -141,6 +127,10 @@ if [ -n "${GF3D_TEST_GFDB}" ]; then
 
   if [ ! -e "${GF3D_TEST_GFDB}/mesh_info.h5" ]; then
     echo "GF3D_TEST_GFDB is set but has no mesh_info.h5: ${GF3D_TEST_GFDB}" >> $testdir/results.log
+    return 1
+  fi
+  if [ ! -e "$CMT" ] || [ ! -e "$FORCE" ]; then
+    echo "GF3D_TEST_GFDB needs GF3D_TEST_CMT and GF3D_TEST_FORCE, sources inside that database" >> $testdir/results.log
     return 1
   fi
   GFDB="${GF3D_TEST_GFDB}"
@@ -155,6 +145,9 @@ else
   fi
   GFDB="$FIXTURE_MADE"
   FIXTURE_DIR=`dirname "$GFDB"`
+  CMT="$FIXTURE_DIR/CMTSOLUTION"
+  FORCE="$FIXTURE_DIR/FORCESOLUTION"
+  REFERENCE="$FIXTURE_DIR/reference.txt"
 fi
 
 # read_reference <key> -> the value, or empty when there is no reference file.
@@ -173,7 +166,7 @@ fi
 if [ -n "$REFERENCE" ]; then
   echo "reference: $REFERENCE" >> $testdir/results.log
 else
-  echo "reference: (none; solver comparisons will be reported, not asserted)" >> $testdir/results.log
+  echo "reference: (none; comparisons with it will be reported, not asserted)" >> $testdir/results.log
 fi
 
 return 0

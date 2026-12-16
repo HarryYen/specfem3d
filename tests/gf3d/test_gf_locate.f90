@@ -26,32 +26,17 @@
 !=====================================================================
 
 !----
-!---- test_gf_locate -- source location against the solver's own output
+!---- test_gf_locate -- from the three numbers of a source file to a position
+!---- in an element
 !----
-!---- This is the one step in the whole project with no second
-!---- implementation to lean on. gf_cross_validate.py never converts
-!---- lat/lon/depth to Cartesian at all: parse_solver_output() reads x, y, z
-!---- and nu straight out of OUTPUT_FILES/output_solver.txt. So the only
-!---- oracle is the solver's own text output, and this test is where the
-!---- geographic chain -- geocentric colatitude, topography, ellipticity on
-!---- the surface radius, depth -- is pinned.
-!----
-!---- The reference values are extracted by the runner and passed as
-!---- arguments; grep and awk are the right tools for that and keep the
-!---- parsing visible.
-!----
-!---- On the tolerance. locate_sources.f90:444 prints its position through
-!---- sngl(), so the reference carries float32 precision: about 3e-8 at the
-!---- magnitude of these coordinates. Asking for better than the oracle can
-!---- express would be asking for noise, so the assertion is 1e-7 and the
-!---- measured value is printed. On the shipped global example the agreement
-!---- is 2.1e-8, i.e. below the last digit the solver prints.
+!---- The reference file holds where the source is, from outside the library:
+!---- the fixture's closed-form geometry with the UTM position PROJ gives
+!---- (make_fixture_db.f90). Keys: x, y, z (m), xi, eta, gamma, and for a
+!---- planar surface its slopes slope_x, slope_y. Without one those
+!---- comparisons are reported as not made and everything else still runs.
 !----
 !---- usage:
-!----   test_gf_locate <GFDB> <lat> <lon> <depth_km> <x_ref> <y_ref> <z_ref> [<GFDB2>]
-!----
-!---- The optional second database exercises the kd-tree ownership guard;
-!---- see the header of src/gf3d/gf_locate.F90.
+!----   test_gf_locate <GFDB> <latorUTM> <longorUTM> <depth_km | z_m> [<reference>]
 !----
 
   program test_gf_locate
@@ -67,33 +52,42 @@
 
   implicit none
 
-  ! agreement with a reference the solver printed through sngl()
-  double precision, parameter :: TOL_POSITION = 1.d-7
-  ! output_solver.txt prints xi,eta,gamma through sngl()
-  double precision, parameter :: TOL_LOCAL_COORD = 1.d-7
+  ! UTM: the solver's series against PROJ's, and a latitude written to 1e-6
+  ! degrees; far below the 0.25 m of a float32 northing either way
+  double precision, parameter :: TOL_POSITION = 1.d-2
+  ! z = elevation - depth, the elevation interpolated from float32 values
+  double precision, parameter :: TOL_DEPTH = 1.d-3
+  ! the interpolation error of a surface that is not planar, over 2 km
+  double precision, parameter :: TOL_DEPTH_BUMP = 5.d-2
+  ! the float32 rounding of y, 0.25 m, over the 1 km half width of an element
+  double precision, parameter :: TOL_LOCAL_COORD = 3.d-4
+  double precision, parameter :: TOL_SLOPE = 1.d-5
 
-  ! |mapped - target| after the Newton iteration, in km. The solver reports
-  ! 7.1e-13 km for the shipped global example; 1e-9 km is a micrometre and
-  ! still four orders of slack.
-  double precision, parameter :: TOL_CLOSURE_KM = 1.d-9
+  ! |mapped - target| after the Newton iteration, in m: a double precision
+  ! northing resolves 5e-10 m
+  double precision, parameter :: TOL_CLOSURE_M = 1.d-6
+
+  ! what the depth -> z iteration may need
+  integer, parameter :: NITER_MAX = 4
 
   ! local parameters
-  character(len=MAX_STRING_LEN) :: dbpath
+  character(len=MAX_STRING_LEN) :: dbpath,reffile
   type(t_gfdb) :: db,db2
   type(t_gf_location) :: loc,loc2,loc_again
   integer :: nfail,ierr,nargs,i,j
   double precision :: lat,lon,depth_km
-  double precision, dimension(NDIM) :: xyz_ref
+  double precision, dimension(NDIM) :: xyz_ref,slope_ref
+  double precision :: far1,tol_z
   double precision :: err,worst,dot
   integer :: owner_first,owner_second
-  logical :: have_reference,have_local_ref
+  logical :: have_reference,have_slope,found
   double precision, dimension(NDIM) :: xi_ref
 
   nfail = 0
 
   nargs = command_argument_count()
   if (nargs < 4) then
-    write(*,'(a)') 'usage: test_gf_locate <GFDB> <lat> <lon> <depth_km> [<x_ref> <y_ref> <z_ref>]'
+    write(*,'(a)') 'usage: test_gf_locate <GFDB> <latorUTM> <longorUTM> <depth> [<reference>]'
     stop 1
   endif
 
@@ -102,29 +96,25 @@
   call read_double_arg(3,lon)
   call read_double_arg(4,depth_km)
 
-  ! The solver reference is optional. It describes one specific database --
-  ! the forward run that produced it -- so it is supplied only when the
-  ! runner was given one to go with the database it is testing. Without it
-  ! everything here still runs except the two comparisons against the
-  ! solver's own Cartesian position, which are reported instead.
-  have_reference = (nargs >= 7)
+  have_reference = .false.
+  have_slope = .false.
   xyz_ref(:) = 0.d0
-  if (have_reference) then
-    call read_double_arg(5,xyz_ref(1))
-    call read_double_arg(6,xyz_ref(2))
-    call read_double_arg(7,xyz_ref(3))
-  endif
-
-  ! The solver's own xi,eta,gamma, when the reference carries them. This is
-  ! the only assertion in the suite that says we chose the element the
-  ! forward run chose: the Cartesian position above is the same point
-  ! whichever element it is expressed in, so it cannot tell them apart.
-  have_local_ref = (nargs >= 10)
   xi_ref(:) = 0.d0
-  if (have_local_ref) then
-    call read_double_arg(8,xi_ref(1))
-    call read_double_arg(9,xi_ref(2))
-    call read_double_arg(10,xi_ref(3))
+  slope_ref(:) = 0.d0
+  if (nargs >= 5) then
+    call get_command_argument(5,reffile)
+    call read_reference('x',xyz_ref(1),have_reference)
+    call read_reference('y',xyz_ref(2),found) ; have_reference = have_reference .and. found
+    call read_reference('z',xyz_ref(3),found) ; have_reference = have_reference .and. found
+    call read_reference('xi',xi_ref(1),found) ; have_reference = have_reference .and. found
+    call read_reference('eta',xi_ref(2),found) ; have_reference = have_reference .and. found
+    call read_reference('gamma',xi_ref(3),found) ; have_reference = have_reference .and. found
+    if (.not. have_reference) then
+      write(*,'(a)') 'incomplete reference file: '//trim(reffile)
+      stop 1
+    endif
+    call read_reference('slope_x',slope_ref(1),have_slope)
+    call read_reference('slope_y',slope_ref(2),found) ; have_slope = have_slope .and. found
   endif
 
   write(*,'(a)') ''
@@ -135,7 +125,7 @@
   if (have_reference) then
     write(*,'(a,3es22.14)') '  reference  = ',xyz_ref(1),xyz_ref(2),xyz_ref(3)
   else
-    write(*,'(a)')          '  reference  = (none supplied; solver comparison not asserted)'
+    write(*,'(a)')          '  reference  = (none supplied; position not compared)'
   endif
   write(*,'(a)') ''
 
@@ -145,6 +135,8 @@
     write(*,'(a)') '  '//trim(gf_error_string(ierr))//': '//trim(gf_errmsg)
     stop 1
   endif
+  write(*,'(a,l1,a,l1)') '  SUPPRESS_UTM_PROJECTION = ',db%suppress_utm, &
+                         ', USE_SOURCES_RECEIVERS_Z = ',db%use_z
 
   !--------------------------------------------------------------------
   ! 1. the locate itself
@@ -169,47 +161,49 @@
   call gf_report_true('morton_hex is set                 ',len_trim(loc%morton_hex) > 0,nfail)
 
   !--------------------------------------------------------------------
-  ! 2. physical position against the solver
+  ! 2. physical position, against the reference
   !
-  ! Both the target -- our own geographic chain, which never touches the
-  ! stored element coordinates -- and the mapped point, which comes out of
-  ! the element map at the located xi/eta/gamma. They test different things:
-  ! the first the geographic conversion, the second that the Newton iteration
-  ! actually converged onto it.
+  ! Both the target -- projection and depth -> z -- and the mapped point,
+  ! which comes out of the element map at the located xi/eta/gamma. They
+  ! test different things: the first the conventions, the second that the
+  ! Newton iteration actually converged onto it.
   !--------------------------------------------------------------------
 
   if (have_reference) then
-    worst = 0.d0
-    do i = 1,NDIM
-      worst = max(worst,abs(loc%xyz_target(i) - xyz_ref(i)))
-    enddo
-    call gf_report('geographic chain vs output_solver ',worst,TOL_POSITION,nfail)
+    call gf_report('x, y of the target vs reference, m',max(abs(loc%xyz_target(1) - xyz_ref(1)), &
+                   abs(loc%xyz_target(2) - xyz_ref(2))),TOL_POSITION,nfail)
+    tol_z = TOL_DEPTH
+    if (.not. db%use_z .and. .not. have_slope) tol_z = TOL_DEPTH_BUMP
+    call gf_report('z of the target vs reference, m   ',abs(loc%xyz_target(3) - xyz_ref(3)),tol_z,nfail)
 
     worst = 0.d0
     do i = 1,NDIM
       worst = max(worst,abs(loc%xyz(i) - xyz_ref(i)))
     enddo
-    call gf_report('mapped position vs output_solver  ',worst,TOL_POSITION,nfail)
+    call gf_report('mapped position vs reference, m   ',worst,max(TOL_POSITION,tol_z),nfail)
+
+    worst = max(abs(loc%xi - xi_ref(1)),abs(loc%eta - xi_ref(2)),abs(loc%gamma - xi_ref(3)))
+    call gf_report('xi,eta,gamma vs reference         ',worst,TOL_LOCAL_COORD,nfail)
   else
-    write(*,'(a)') '     no solver reference for this database: the geographic'
-    write(*,'(a)') '     chain is not compared (it has no other oracle)'
+    write(*,'(a)') '     no reference for this database: the position is not compared'
   endif
 
-  ! The element the solver used, and where in it. A source may legitimately
-  ! sit outside its element -- the shipped global example is at
-  ! gamma = 1.053 because the forward run put it there -- so the test is
-  ! agreement with the solver, never |xi| <= 1.
-  if (have_local_ref) then
-    worst = max(abs(loc%xi - xi_ref(1)), &
-                abs(loc%eta - xi_ref(2)), &
-                abs(loc%gamma - xi_ref(3)))
-    call gf_report('xi,eta,gamma vs output_solver     ',worst,TOL_LOCAL_COORD,nfail)
-  else
-    write(*,'(a)') '     no solver xi,eta,gamma for this database: the element'
-    write(*,'(a)') '     choice is not compared'
-  endif
+  call gf_report('Newton closure |mapped-target|, m ',loc%distance_m,TOL_CLOSURE_M,nfail)
 
-  call gf_report('Newton closure |mapped-target| km ',loc%distance_km,TOL_CLOSURE_KM,nfail)
+  ! the depth -> z iteration
+  if (db%use_z) then
+    call gf_report_true('z is the source file''s own        ',loc%xyz_target(3) == depth_km,nfail)
+    call gf_report_true('no iteration, no elevation, slope ', &
+                        loc%niter_depth == 0 .and. loc%elevation == 0.d0 .and. all(loc%grad_h == 0.d0),nfail)
+  else
+    write(*,'(a,i0)') '     depth iterations = ',loc%niter_depth
+    call gf_report_true('the iteration ran, and converged  ', &
+                        loc%niter_depth >= 1 .and. loc%niter_depth <= NITER_MAX,nfail)
+    call gf_report('z == elevation - depth, m         ', &
+                   abs(loc%xyz_target(3) - (loc%elevation - 1000.d0*depth_km)),TOL_DEPTH,nfail)
+    if (have_slope) call gf_report('surface slope vs reference        ', &
+                   max(abs(loc%grad_h(1)-slope_ref(1)),abs(loc%grad_h(2)-slope_ref(2))),TOL_SLOPE,nfail)
+  endif
 
   !--------------------------------------------------------------------
   ! 3. containment and geometry
@@ -218,7 +212,7 @@
   call gf_report_true('containment rule satisfied        ', &
                       max(abs(loc%xi),abs(loc%eta),abs(loc%gamma)) <= GF_XI_TOL,nfail)
 
-  call gf_report('accepted element anchor residual  ',loc%anchor_err,GF_ANCHOR_TOL,nfail)
+  call gf_report('accepted element anchor residual,m',loc%anchor_err,GF_ANCHOR_TOL*db%length_scale,nfail)
 
   ! The locate checks the anchors on the coordinates it already read rather
   ! than reading them again. Same routine, same doubles, so bitwise: this is
@@ -236,10 +230,9 @@
   !--------------------------------------------------------------------
   ! 4. nu is a rotation
   !
-  ! The rows are the local North, East and vertical directions in Cartesian,
-  ! so nu nu^T must be the identity with determinant +1. A sign or ordering
-  ! slip in gf_source_nu shows up here rather than as a mirrored seismogram
-  ! component three stages later.
+  ! The rows are North, East and vertical in mesh directions, so nu nu^T
+  ! must be the identity. A sign or ordering slip in gf_source_nu shows up
+  ! here rather than as a mirrored seismogram component later.
   !--------------------------------------------------------------------
 
   worst = 0.d0
@@ -255,10 +248,9 @@
   enddo
   call gf_report('nu is orthonormal                 ',worst,1.d-14,nfail)
 
-  ! right-handed: det(nu) = +1 for (N,E,Z-up)? The Harvard convention in
-  ! locate_sources.f90:300-311 makes (N,E,Z) left-handed, so the determinant
-  ! is -1. Asserting the value rather than the magnitude is the point: it
-  ! pins the handedness that the reciprocal force components inherit.
+  ! (N,E,Z-up) is left-handed, so the determinant is -1. Asserting the value
+  ! rather than the magnitude is the point: it pins the handedness that the
+  ! reciprocal force components inherit.
   dot = loc%nu(1,1)*(loc%nu(2,2)*loc%nu(3,3) - loc%nu(2,3)*loc%nu(3,2)) &
       - loc%nu(1,2)*(loc%nu(2,1)*loc%nu(3,3) - loc%nu(2,3)*loc%nu(3,1)) &
       + loc%nu(1,3)*(loc%nu(2,1)*loc%nu(3,2) - loc%nu(2,2)*loc%nu(3,1))
@@ -267,21 +259,36 @@
   !--------------------------------------------------------------------
   ! 5. a position outside the database is an error, not a guess
   !
-  ! find_containing_element (gf_cross_validate.py:189) warns and returns
-  ! xi=eta=gamma=0 at the nearest centroid, which yields a seismogram that
-  ! looks entirely plausible and is wrong. This asserts the library refuses.
+  ! The search always has a nearest element, and extracting there would give
+  ! a seismogram that looks entirely plausible and is wrong.
   !--------------------------------------------------------------------
 
-  call gf_locate_source(db,-lat,lon+180.d0,depth_km,loc2,ierr)
-  call gf_report_true('antipode is rejected, not guessed ',ierr == GF_ERR_NO_ELEMENT,nfail)
-  if (ierr == GF_ERR_NO_ELEMENT) then
-    write(*,'(a,a)') '     reported: ',trim(gf_errmsg)
-  endif
+  ! 10 degrees, or 1000 km, to the north
+  far1 = lat + 10.d0
+  if (db%suppress_utm) far1 = lat + 1.d6
+  call gf_locate_source(db,far1,lon,depth_km,loc2,ierr)
+  call gf_report_true('far away is rejected, not guessed ',ierr == GF_ERR_NO_ELEMENT,nfail)
+  if (ierr == GF_ERR_NO_ELEMENT) write(*,'(a,a)') '     reported: ',trim(gf_errmsg)
 
-  ! A NaN passes reduce()'s range test -- both comparisons are false -- and
-  ! reaches the kd-tree, whose "found no point" branch is a stop. The screen
-  ! is in gf_locate_source, so the Fortran route is covered by it too and
-  ! the process is still here to assert that.
+  ! under the stored elements, by less than one element
+  if (db%use_z) then
+    call gf_locate_source(db,lat,lon,minval(db%centroid(3,:)) - 3.d3,loc2,ierr)
+  else
+    call gf_locate_source(db,lat,lon,depth_km + 1.d-3*(loc%xyz(3) - minval(db%centroid(3,:)) + 3.d3),loc2,ierr)
+  endif
+  if (have_reference) then
+    call gf_report_true('just below the block is rejected  ',ierr == GF_ERR_NO_ELEMENT,nfail)
+    if (ierr == GF_ERR_NO_ELEMENT) write(*,'(a,a)') '     reported: ',trim(gf_errmsg)
+  endif
+  ! far below and far above
+  call gf_locate_source(db,lat,lon,depth_km + 1.d6,loc2,ierr)
+  call gf_report_true('far above or below is rejected    ',ierr == GF_ERR_NO_ELEMENT,nfail)
+  call gf_locate_source(db,lat,lon,depth_km - 1.d6,loc2,ierr)
+  call gf_report_true('and the other way                 ',ierr == GF_ERR_NO_ELEMENT,nfail)
+
+  ! A NaN would reach the kd-tree, whose "found no point" branch is a stop.
+  ! The screen is in gf_locate_source, and the process is still here to
+  ! assert that.
   call gf_locate_source(db,gf_quiet_nan(),lon,depth_km,loc2,ierr)
   call gf_report_true('a NaN latitude is refused         ',ierr == GF_ERR_ARG,nfail)
   call gf_locate_source(db,lat,lon,gf_quiet_nan(),loc2,ierr)
@@ -295,8 +302,7 @@
   ! variables, so which open it describes is tracked by t_gfdb%open_id.
   ! Opening the same directory a second time is a different open, and is
   ! therefore the same exercise as a second database would be -- without
-  ! needing one. Both shipped examples are gitignored, so a check that needed
-  ! two of them ran only on a machine that had built both.
+  ! needing one.
   !
   ! The owner is what is asserted. Two handles on one directory hold
   ! identical centroids, so a tree that was never rebuilt would still return
@@ -412,5 +418,39 @@
   endif
 
   end subroutine read_double_arg
+
+!
+!-------------------------------------------------------------------------------------------------
+!
+
+  subroutine read_reference(key,val,found)
+
+! the value of `key` in the reference file
+
+  implicit none
+
+  character(len=*), intent(in) :: key
+  double precision, intent(out) :: val
+  logical, intent(out) :: found
+
+  ! local parameters
+  character(len=MAX_STRING_LEN) :: line
+  integer :: iunit,ios
+
+  val = 0.d0
+  found = .false.
+  open(newunit=iunit,file=trim(reffile),status='old',action='read',iostat=ios)
+  if (ios /= 0) return
+  do
+    read(iunit,'(a)',iostat=ios) line
+    if (ios /= 0) exit
+    if (index(line,key//' ') /= 1) cycle
+    read(line(len(key)+1:),*,iostat=ios) val
+    found = (ios == 0)
+    exit
+  enddo
+  close(iunit)
+
+  end subroutine read_reference
 
   end program test_gf_locate
