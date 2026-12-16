@@ -160,7 +160,8 @@ that the solver would use for a source at the same horizontal position, so that 
 source depth can be converted to $z$ at extraction. The solver's surface elevation is
 itself an interpolation of the surface GLL points, so with topography a depth converted
 at extraction can differ slightly from the one in a forward simulation; the
-difference is expected to be far smaller than the wavelengths the mesh resolves. A mesh without a top free surface
+difference is far smaller than the wavelengths the mesh resolves
+(Section~\ref{sec:gf-extract}). A mesh without a top free surface
 (for example with \texttt{STACEY\_INSTEAD\_OF\_FREE\_SURFACE}) has no depth convention;
 the solver then stops and asks for \texttt{USE\_SOURCES\_RECEIVERS\_Z = .true.}
 
@@ -197,6 +198,190 @@ $3\cdot3\cdot125\cdot n_t\cdot4$ bytes with single precision and NGLL = 5.
 \texttt{mesh\_info.h5} carries the tag \texttt{flavor = cartesian} and a format
 version, so that tools can tell a Cartesian database from a SPECFEM3D\_GLOBE one.
 
+\section{Extracting Seismograms}\label{sec:gf-extract}
+
+The extraction library is in \texttt{src/gf3d/}. With the code configured for HDF5,
+build it with
+\begin{verbatim}
+make gf3d
+\end{verbatim}
+This creates the command line tool \texttt{bin/xgf3d}, the library
+\texttt{lib/libgf3d.a} and the Fortran module file \texttt{include/gf3d.mod}. None of
+them needs MPI. The tool and the library use the same code and give the same numbers.
+
+Each extraction locates the source in the database, builds the weights of
+Equation~(\ref{eq:gf-weights}), computes the trace at each station, and applies the
+source time function. Seismograms are displacements in m, with time in s and
+$t=0$ at the origin time plus the \texttt{time shift} of the source, as in the
+solver. By default the output starts where a forward simulation of the same source
+would start, and it has the sampling of the database, \texttt{GF\_SUBSAMPLE\_STEP}
+$\times\,\Delta t$.
+
+\paragraph{Source files.}
+A source is given by the \texttt{CMTSOLUTION} or \texttt{FORCESOLUTION} a forward
+simulation would use, in the coordinates of the simulations that wrote the database:
+latitude and longitude in degrees (or UTM $y$ and $x$ in m with
+\texttt{SUPPRESS\_UTM\_PROJECTION = .true.}), and depth in km below the free surface
+(or $z$ in m with \texttt{USE\_SOURCES\_RECEIVERS\_Z = .true.}). The moment tensor
+must be in the Harvard convention of the \texttt{CMTSOLUTION}: $r$ up, $t$ south,
+$p$ east. The UTM settings are read from the database, not from a \texttt{Par\_file}.
+One source per file is supported.
+
+\paragraph{Components.}
+The three components are always the mesh directions $y$, $x$ and $z$, which the library
+calls N, E and Z. With a UTM projection they are grid north, grid east and up: like the
+solver, the library does not correct for the small angle between grid north and true north.
+
+\paragraph{Depth.}
+A depth is converted to $z$ with the surface elevation stored in the element that
+contains the source. The solver interpolates the elevation from the nearest surface
+points with a different formula, so under topography the two source positions differ
+slightly in $z$. On the example of Section~\ref{sec:gf-examples} the difference is at most
+6.1~m. With a flat surface there is no difference. A position that is not in
+a stored element is an error; the message gives the closest stored element.
+
+\paragraph{Source time function.}
+The stored traces already contain the database Gaussian of half duration
+$h_{\mathrm{db}}$. A forward simulation with a \texttt{CMTSOLUTION} uses an error
+function of half duration $h = h_{\mathrm{CMT}}/1.628$
+(see Figure~\ref{fig:gauss.vs.triangle}). The convolution of two Gaussians is
+a Gaussian whose squared half duration is the sum of the two squared half
+durations. Therefore the code convolves the trace once, with an error function
+of half duration
+\begin{equation}
+h_{\mathrm{corr}} = \sqrt{h^2 - h_{\mathrm{db}}^2},
+\end{equation}
+and the result matches a forward simulation with half duration $h$
+\citep{Sawade2024}. A force with a Gaussian source time function
+(\texttt{source time function: 0}) is treated in the same way, with a Gaussian; the
+types \texttt{2} (error function) and \texttt{4} (the Gaussian of Meschede et al.) are also supported, and the other types
+stop with an error. If $h \le h_{\mathrm{db}}$, no correction is possible: the output
+keeps the half duration of the database, and the report of \texttt{xgf3d} says
+\texttt{guard = T} and \texttt{GUARD}. In the example, $h_{\mathrm{db}} = 0.57$~s, so the
+half duration in a \texttt{CMTSOLUTION} must be longer than $0.57 \times 1.628 = 0.93$~s.
+
+The database also holds nothing above the cutoff frequency of its low-pass filter. To
+compare an extracted seismogram with a forward simulation at the highest frequencies,
+filter the forward trace with the same filter, as
+\url{utils/green_function/gf_compare.py} does.
+
+\paragraph{Element cache.}
+For each source, the library reads the displacement of one element for all
+stations from disk. If you compute many sources that are close to each other, for example
+in an inversion, open the database with \texttt{max\_elements = N}. The library then keeps
+the $N$ most recently used elements in memory and removes the one that was used least
+recently when the cache is full. The results are the same as without the cache. Each
+element needs $9\cdot125\cdot n_t\cdot n_{\mathrm{sta}}\cdot4$ bytes of memory.
+The default is \texttt{0}, no cache. If the code is configured with
+\texttt{-{}-enable-openmp}, an extraction from the cache computes the stations in parallel.
+In the example (three stations, 235 time samples),
+one extraction takes about 2~ms from disk and 0.5~ms from the cache on one core.
+
+\subsection{Command line tool}
+
+\texttt{xgf3d} reads a database and a source file, and writes seismograms.
+It detects from the file content whether the source is a \texttt{CMTSOLUTION}
+or a \texttt{FORCESOLUTION}. The main modes are:
+\begin{verbatim}
+xgf3d --info <GFDB>                                       describe a database
+xgf3d --locate <GFDB> <latorUTM> <longorUTM> <depth>      locate a position
+xgf3d --seis <GFDB> <SOURCE> <outdir> [options]           compute seismograms
+\end{verbatim}
+For example:
+\begin{verbatim}
+mkdir -p OUTPUT_GF
+bin/xgf3d --seis GFDB DATA/CMTSOLUTION OUTPUT_GF
+\end{verbatim}
+This writes two-column ASCII files \texttt{NET.STA.CHA.semd}, as the solver does, for
+every station in the database. The output directory must exist. The band code of the
+channel follows the sampling of the database (Appendix~\ref{cha:channel-codes}), so it can differ
+from the one of a forward simulation, for example \texttt{MXZ} instead of \texttt{BXZ}.
+Useful options are:
+\begin{itemize}
+\item \texttt{-{}-partials 1}: also write the partial derivatives with respect to
+  the six moment tensor components, in m per dyne-cm, as \texttt{NET.STA.CHA.semd.Mrr}
+  to \texttt{.Mtp},
+\item \texttt{-{}-partials 2}: also the derivatives with respect to latitude and longitude
+  (m per degree), depth (m per km) and centroid time (m per s), as \texttt{.lat},
+  \texttt{.lon}, \texttt{.dep} and \texttt{.tim}. For a source given in UTM coordinates or
+  $z$, they are per m. The latitude and longitude derivatives are at constant depth: they
+  include the slope of the free surface.
+\item \texttt{-{}-t0}: an earlier start time.
+\end{itemize}
+Partial derivatives are available for a \texttt{CMTSOLUTION} only.
+See \texttt{xgf3d -{}-help} for all options.
+
+\subsection{Fortran API}
+
+The Fortran module \texttt{gf3d} gives the same functions to your own program.
+Every routine returns an error code \texttt{ierr}; the library never stops
+your program. A minimal program:
+\begin{verbatim}
+program extract
+  use gf3d
+  implicit none
+  type(t_gfdb) :: db
+  type(t_gf_source) :: src
+  double precision, allocatable :: synt(:,:,:), t(:)
+  double precision :: t0
+  integer :: ierr
+
+  call gf_open('GFDB', db, ierr, max_elements = 4)
+  call check(ierr)
+  call gf_read_cmt_source(db, 'CMTSOLUTION', src, ierr)
+  call check(ierr)
+  call gf_default_t0(src, t0, ierr)    ! start time of a forward simulation
+  call check(ierr)
+  call get_seismograms(db, src, t0, synt, ierr, t)
+  call check(ierr)
+
+  ! synt(station, component N/E/Z, time) in m; t(time) in s
+  print *, db%stations(1)%id, maxval(abs(synt(1,:,:)))
+  call gf_release(db)
+
+contains
+
+  subroutine check(ierr)
+    integer, intent(in) :: ierr
+    if (ierr /= GF_OK) then
+      print *, trim(gf_errmsg)
+      stop 1
+    endif
+  end subroutine check
+
+end program extract
+\end{verbatim}
+Compile it with the compiler that built the library, and link HDF5 as for the solver:
+\begin{verbatim}
+gfortran extract.f90 -I<specfem>/include -L<specfem>/lib -lgf3d \
+         -L<hdf5>/lib -lhdf5_fortran -lhdf5hl_fortran -lhdf5
+\end{verbatim}
+\texttt{get\_partials} returns the partial derivatives as well.
+
+\subsection{Element data and weights}\label{sec:gf-weights-api}
+
+A program that evaluates many sources in the same element can do the sum of
+Equation~(\ref{eq:gf-weights}) itself, on a GPU for example, and call the
+library only for the ingredients:
+\begin{itemize}
+\item \texttt{gf\_element\_export}: the stored displacement of one element for a set
+  of stations, in the order the sum reads it. It is read once per element, and does not
+  use the element cache.
+\item \texttt{gf\_source\_weights}: the weights $w$ of a source, the weights of its partial
+  derivatives, and an amplitude factor per station. It is called once per
+  source and reads no displacement.
+\item \texttt{gf\_stf\_taps}: the kernel of the source time function.
+\end{itemize}
+For station $s$, force component $a$ and stored sample $t$, the trace before
+the source time function is
+\begin{equation}
+x_{s,a}(t) = \mathrm{scale}_s \sum_{m} u_{s,a}(t,m)\, w_m,
+\qquad m = p + 3\,(i + 5j + 25k).
+\end{equation}
+A partial derivative is the same sum with its own weights. The centroid time has no
+weight: a change of it shifts the trace. The comments of these routines
+in \texttt{src/gf3d/} give the exact shapes and units.
+
 \section{Example}\label{sec:gf-examples}
 
 \texttt{EXAMPLES/applications/green\_function\_database/} builds a database for
@@ -211,3 +396,26 @@ uv run snakemake --cores 12 --config variant=topo
 It meshes the model, runs the three reciprocal simulations of each station (stations
 in parallel, components in sequence), builds the manifest and checks the database.
 See the \texttt{README.md} of the example for the settings.
+
+The target \texttt{validate} also runs a forward simulation for each of eight sources, one
+moment tensor and one force near each GF location, extracts the same seismograms from the
+database and compares them:
+\begin{verbatim}
+uv run snakemake --cores 8 --config variant=topo -- validate
+\end{verbatim}
+The moment tensor has six different non-zero components and the force three, so that an
+error in a sign or in the order of the components would show. The forward seismograms are filtered with the
+low-pass filter of the database before the comparison. The largest relative misfit
+$\|u_{\mathrm{GF}}-u_{\mathrm{fwd}}\|_2/\|u_{\mathrm{fwd}}\|_2$ of any station and component is
+$1.5\times10^{-3}$ with the flat surface and $4.4\times10^{-3}$ with topography; the workflow
+fails above $5\times10^{-3}$
+(Figure~\ref{fig:gf-validation}).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.9\textwidth]{figures/gf_validation_topo.jpg}
+\caption{Seismograms extracted from the example database with topography
+compared with forward simulations, for eight sources, three stations and three components:
+relative misfit, amplitude ratio and time lag.}
+\label{fig:gf-validation}
+\end{figure}
