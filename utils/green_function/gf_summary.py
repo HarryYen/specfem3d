@@ -23,6 +23,7 @@ its own gate file and never the figures needed to see why it failed.
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 COMPONENTS = ("N", "E", "Z")
@@ -62,8 +63,11 @@ def main():
         write_table(args, rows)
 
     gated = [r for r in rows if r["gated"]]
-    worst = max(r["rel_l2"] for r in gated)
-    failing = [r for r in gated if args.threshold is not None and r["rel_l2"] > args.threshold]
+    # NaN compares false with the threshold: a misfit that is not finite fails here
+    failing = [r for r in gated if not math.isfinite(r["rel_l2"])
+               or (args.threshold is not None and r["rel_l2"] > args.threshold)]
+    finite = [r["rel_l2"] for r in gated if math.isfinite(r["rel_l2"])]
+    worst = max(finite) if len(finite) == len(gated) else math.nan
     print(f"{args.title}: worst relative L2 {worst:.3e} over {len(gated)} gated components "
           f"({len(rows) - len(gated)} more below the size limit)")
     for r in failing:

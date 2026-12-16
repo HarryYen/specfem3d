@@ -184,6 +184,9 @@ def read_semd(directory, station, t_first, dt):
         if len(files) != 1:
             raise SystemExit(f"{directory}: expected one {c} component of {station}, found {len(files)}")
         data = np.loadtxt(files[0])
+        if not np.all(np.isfinite(data)):
+            # NaN compares false with any threshold, so it would pass the gate
+            raise SystemExit(f"{files[0]}: holds values that are not finite")
         first = data[0, 0] if t_first is None else t_first
         tc = first + np.arange(len(data)) * dt
         if np.max(np.abs(tc - data[:, 0])) > 1e-5 * max(1.0, abs(tc[-1])):
@@ -537,6 +540,8 @@ def main():
                   f"{m['peak_ratio']:11.6f} {m['lag_seconds']:+9.4f} "
                   f"{m['max_resid_over_peak']:10.3e} {m['spectrum_ratio_rms_log']:9.2e}  {m['gated']}")
             if m["gated"]:
+                if not np.isfinite(m["rel_l2"]):
+                    raise SystemExit(f"{station} {c}: the misfit is not finite")
                 worst = max(worst, m["rel_l2"])
         out["stations"][station] = result
 

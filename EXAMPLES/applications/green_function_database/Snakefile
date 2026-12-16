@@ -42,6 +42,9 @@ if VARIANT not in ("flat", "topo"):
 SPECFEM_DIR = os.path.abspath(config.get("SPECFEM_DIR", os.path.join("..", "..", "..")))
 SPECFEM_BIN = os.path.abspath(config.get("SPECFEM_BIN", os.path.join(SPECFEM_DIR, "bin")))
 GF_UTILS = os.path.join(SPECFEM_DIR, "utils", "green_function")
+# inputs of the rules that run them, so that a rebuilt executable reruns its results
+XSPECFEM3D = os.path.join(SPECFEM_BIN, "xspecfem3D")
+XGF3D = os.path.join(SPECFEM_BIN, "xgf3d")
 NPROC = int(config.get("NPROC", 4))
 MPIRUN = config.get("MPIRUN", "mpirun -np {nproc}").format(nproc=NPROC)
 NSTEP = config.get("NSTEP", None)
@@ -235,6 +238,7 @@ rule reciprocal:
     """One reciprocal simulation: force in direction comp at the station."""
     input:
         previous_component,
+        XSPECFEM3D,
     output:
         flag=os.path.join(SIMDIR, "{station}", "done_{comp}.flag"),
     wildcard_constraints:
@@ -293,6 +297,7 @@ rule forward:
     """One forward simulation of a validation source."""
     input:
         os.path.join(BASE, "mesh.done"),
+        XSPECFEM3D,
     output:
         flag=os.path.join(VALDIR, "{case}", "done.flag"),
     threads: NPROC
@@ -318,6 +323,7 @@ rule extract:
     """The same source from the database."""
     input:
         os.path.join(VARIANT, "check.ok"),
+        XGF3D,
     output:
         log=os.path.join(VALOUT, "{case}", "xgf3d.log"),
     run:
@@ -386,6 +392,7 @@ rule guard:
     """A source shorter than the database's own half duration must be reported as such."""
     input:
         os.path.join(VARIANT, "check.ok"),
+        XGF3D,
     output:
         os.path.join(VALOUT, "guard.ok"),
     run:
