@@ -17,18 +17,21 @@ Usage (from this directory, after compiling SPECFEM3D with --with-hdf5):
     uv run snakemake --cores 8  --config variant=flat MPIRUN="srun -n {nproc} --exact"   # inside Slurm
 
     uv run snakemake --cores 8  --config variant=flat -- validate  # database, then validation
+    uv run snakemake --cores 8  --config variant=flat -- demos     # and the API demonstrations
 
 Configuration (override with --config KEY=VALUE):
     variant      flat | topo                                     (default flat)
     SPECFEM_DIR  SPECFEM3D root directory (for utils/)            (default ../../..)
     SPECFEM_BIN  directory with xmeshfem3D, xgenerate_databases, xspecfem3D
-                 and, for validate, xgf3d
-                                                                  (default SPECFEM_DIR/bin)
+                 and, for validate, xgf3d; for demos, lib/ and include/ beside
+                 it hold libgf3d.so, gf3d.mod and gf3d.h       (default SPECFEM_DIR/bin)
     NPROC        MPI ranks per run, must match the mesh (default 4)
     MPIRUN       launcher, {nproc} is replaced                    (default "mpirun -np {nproc}")
     NSTEP        override NSTEP of the Par_file (e.g. a short CI run)
     FACTOR_FORCE force magnitude in N                             (default 1.d10)
     THRESHOLD    largest relative L2 misfit validate accepts      (default 5e-3)
+    FC           Fortran compiler of the demos, the one that wrote gf3d.mod
+                                                                  (default gfortran)
 """
 
 import os
@@ -51,6 +54,11 @@ NSTEP = config.get("NSTEP", None)
 FACTOR_FORCE = config.get("FACTOR_FORCE", "1.d10")
 
 THRESHOLD = float(config.get("THRESHOLD", 5e-3))
+
+# the tree `make gf3d` built into: bin/, lib/ and include/ side by side
+BUILD_DIR = os.path.dirname(SPECFEM_BIN)
+LIBGF3D = os.path.join(BUILD_DIR, "lib", "libgf3d.so")
+FC = config.get("FC", "gfortran")
 
 COMMON = "common"
 BASE = os.path.join(VARIANT, "db_base")
@@ -345,6 +353,35 @@ rule compare:
         "python {GF_UTILS}/gf_compare.py --gf {VALOUT}/{wildcards.case} --log {input.log} "
         "--fwd {VALDIR}/{wildcards.case}/OUTPUT_FILES --db {GFDB} --label {wildcards.case} "
         "--json {output.json} --png {VALOUT}/{wildcards.case}"
+
+
+rule demos:
+    """The API demonstrations of api_demos/, Fortran and Python, on this variant's database.
+
+    They read the sources of cases cmt_a and force_a that rule extract writes. Each prints
+    what it measured and fails if the library disagrees with itself; the logs and figures
+    go to <validation_output>/<variant>/demos/.
+    """
+    input:
+        os.path.join(VARIANT, "check.ok"),
+        os.path.join(VALOUT, "cmt_a", "xgf3d.log"),
+        os.path.join(VALOUT, "force_a", "xgf3d.log"),
+        LIBGF3D,
+    output:
+        os.path.join(VALOUT, "demos", "demos.ok"),
+    run:
+        out = os.path.abspath(os.path.dirname(output[0]))
+        fdir = os.path.join("api_demos", "fortran")
+        pdir = os.path.join("api_demos", "python")
+        shell("make -C {fdir} SPECFEM_DIR={BUILD_DIR} FC={FC} > {out}/fortran_build.log 2>&1")
+        for name in ("gf3d_api_demo", "gf3d_events_demo"):
+            shell("cd {fdir} && ./{name} {VARIANT} > {out}/{name}_f90.log 2>&1")
+        # the scripts import gf3d from this tree; GF3D_LIB names the library of SPECFEM_BIN's build
+        for name in ("gf3d_api_demo", "gf3d_events_demo", "gf3d_sampler_demo"):
+            shell("GF3D_LIB={LIBGF3D} python {pdir}/{name}.py --variant {VARIANT} "
+                  "--png {out}/{name}.png > {out}/{name}_py.log 2>&1")
+        with open(output[0], "w") as f:
+            f.write("done\n")
 
 
 rule location:

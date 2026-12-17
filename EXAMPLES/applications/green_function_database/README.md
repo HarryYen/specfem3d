@@ -74,6 +74,35 @@ The database is written to `<variant>/GFDB/`.
 The results are in `validation_output/<variant>/`. Reference tables are in
 `validation_output/gf_compare_summary_<variant>.md`.
 
+## API demonstrations
+
+`api_demos/` holds programs that call the extraction library directly instead of
+`xgf3d`: two in Fortran (`fortran/`, built with its `Makefile`) and three in Python
+(`python/`). They need `make gf3d` (which builds `lib/libgf3d.so`) and the sources that
+`validate` writes, and the target `demos` runs all five after `validate`:
+
+```
+uv run snakemake --cores 8 --config variant=topo -- demos
+```
+
+Logs and figures are written to `validation_output/<variant>/demos/`. The target fails if
+the library disagrees with itself. The programs show:
+
+- `gf3d_api_demo` (Fortran and Python): opening a database, locating a source,
+  seismograms and their ten partial derivatives. The moment tensor partials reproduce the
+  seismogram; a location partial predicts the seismogram of a moved source with an error
+  that falls with the square of the step; an element cache makes returning to an element
+  cheap.
+- `gf3d_events_demo` (Fortran and Python): one open database, one extraction per GF
+  location in `common/DATA/GF_LOCATIONS`.
+- `gf3d_sampler_demo.py`: the element data and weights, contracted in numpy, against the
+  library, and a loop of 200 moved sources that reads each element once.
+
+By hand, from `api_demos/fortran`: `make` (with `SPECFEM_DIR=<build>` for a build outside
+the source tree), then `./gf3d_api_demo topo`. From `api_demos/python`:
+`../../.venv/bin/python gf3d_api_demo.py --variant topo` (set `GF3D_LIB` to
+`<build>/lib/libgf3d.so` for a build outside the source tree).
+
 ## Notes
 
 - The three components of one station must run one after another: they write into the same
