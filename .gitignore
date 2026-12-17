@@ -17,6 +17,7 @@ external_libs/scotch_5.1.12b/src/libscotch/y.output
 
 # Build time
 bin/
+include/
 lib/
 obj/
 src/decompose_mesh/*.mod

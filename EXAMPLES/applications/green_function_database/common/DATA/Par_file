@@ -26,7 +26,7 @@ SUPPRESS_UTM_PROJECTION         = .false.
 NPROC                           = 4
 
 # time step parameters
-NSTEP                           = 2000
+NSTEP                           = 2800
 DT                              = 0.03
 
 # set to true to use local-time stepping (LTS)

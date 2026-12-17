@@ -56,6 +56,11 @@ CPPFLAGS = -I${SETUP} @CPPFLAGS@ $(COND_MPI_CPPFLAGS)
 LDFLAGS = @LDFLAGS@
 MPILIBS += $(LDFLAGS) @LIBS@
 
+# static library archiver (used by src/gf3d/ for lib/libgf3d.a)
+AR = @AR@
+ARFLAGS = rcs
+RANLIB = @RANLIB@
+
 #######################################
 ####
 #### MPI
@@ -454,7 +459,8 @@ endif
 
 # adds compiler flag
 @COND_HDF5_TRUE@FCFLAGS += @HDF5_FCFLAGS@ @HDF5_INCLUDES@ $(FC_DEFINE)USE_HDF5
-@COND_HDF5_TRUE@LDFLAGS += @HDF5_LIBS@ -lhdf5_fortran -lhdf5hl_fortran    # -lhdf5_hl -lhdf5 -lstdc++
+@COND_HDF5_VERSION_2_TRUE@FCFLAGS += $(FC_DEFINE)USE_HDF5_VERSION_2
+@COND_HDF5_TRUE@LDFLAGS += @HDF5_LIBS@ -lhdf5_fortran -lhdf5hl_fortran -lhdf5    # -lhdf5_hl -lstdc++
 
 #######################################
 ####
@@ -549,6 +555,7 @@ ifeq (${USE_BUNDLED_SCOTCH},1)
 	$(MAKE) -C ${SCOTCH_DIR}/src realclean
 endif
 	-rm -rf $E/* $O/*
+	-rm -f $L/libgf3d.a
 
 # unit testing
 # If the first argument is "test"...
@@ -631,6 +638,12 @@ endif
 	@echo "    xsum_kernels"
 	@echo "    xsum_preconditioned_kernels"
 	@echo ""
+ifeq ($(HDF5), yes)
+	@echo "- Green function database extraction: [make gf3d]"
+	@echo "    xgf3d"
+	@echo "    lib/libgf3d.a   (with include/gf3d.mod)"
+	@echo ""
+endif
 	@echo "for unit testing:"
 	@echo "    tests"
 	@echo ""

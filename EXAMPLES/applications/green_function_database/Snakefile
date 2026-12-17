@@ -3,7 +3,9 @@ Snakemake workflow: Green function database for SPECFEM3D Cartesian.
 
 Builds the mesh of one variant (flat or topo free surface), then runs three
 reciprocal simulations (force N, E, Z) per station into one shared database,
-builds the manifest and checks the database structure.
+builds the manifest and checks the database structure. The target `validate`
+then extracts seismograms for eight sources with xgf3d and compares them with
+eight forward simulations of the same sources.
 
 The three components of one station run one after another (they write into the
 same element files); different stations may run at the same time. Each run uses
@@ -14,15 +16,19 @@ Usage (from this directory, after compiling SPECFEM3D with --with-hdf5):
     uv run snakemake --cores 12 --config variant=topo              # three stations in parallel
     uv run snakemake --cores 8  --config variant=flat MPIRUN="srun -n {nproc} --exact"   # inside Slurm
 
+    uv run snakemake --cores 8  --config variant=flat -- validate  # database, then validation
+
 Configuration (override with --config KEY=VALUE):
     variant      flat | topo                                     (default flat)
     SPECFEM_DIR  SPECFEM3D root directory (for utils/)            (default ../../..)
     SPECFEM_BIN  directory with xmeshfem3D, xgenerate_databases, xspecfem3D
+                 and, for validate, xgf3d
                                                                   (default SPECFEM_DIR/bin)
     NPROC        MPI ranks per run, must match the mesh (default 4)
     MPIRUN       launcher, {nproc} is replaced                    (default "mpirun -np {nproc}")
     NSTEP        override NSTEP of the Par_file (e.g. a short CI run)
     FACTOR_FORCE force magnitude in N                             (default 1.d10)
+    THRESHOLD    largest relative L2 misfit validate accepts      (default 5e-3)
 """
 
 import os
@@ -36,10 +42,15 @@ if VARIANT not in ("flat", "topo"):
 SPECFEM_DIR = os.path.abspath(config.get("SPECFEM_DIR", os.path.join("..", "..", "..")))
 SPECFEM_BIN = os.path.abspath(config.get("SPECFEM_BIN", os.path.join(SPECFEM_DIR, "bin")))
 GF_UTILS = os.path.join(SPECFEM_DIR, "utils", "green_function")
+# inputs of the rules that run them, so that a rebuilt executable reruns its results
+XSPECFEM3D = os.path.join(SPECFEM_BIN, "xspecfem3D")
+XGF3D = os.path.join(SPECFEM_BIN, "xgf3d")
 NPROC = int(config.get("NPROC", 4))
 MPIRUN = config.get("MPIRUN", "mpirun -np {nproc}").format(nproc=NPROC)
 NSTEP = config.get("NSTEP", None)
 FACTOR_FORCE = config.get("FACTOR_FORCE", "1.d10")
+
+THRESHOLD = float(config.get("THRESHOLD", 5e-3))
 
 COMMON = "common"
 BASE = os.path.join(VARIANT, "db_base")
@@ -93,6 +104,60 @@ def forcesolution(station, comp):
     )
 
 
+# --- validation sources ---
+#
+# One CMTSOLUTION and one FORCESOLUTION near each GF location, shifted by about
+# 0.3 element so that none sits on a GLL point; (c) is shifted west across the
+# MPI slice boundary, into an element stored as a neighbor.
+VALDIR = os.path.join(VARIANT, "validation")
+VALOUT = os.path.join("validation_output", VARIANT)
+POSITIONS = {  # latorUTM, longorUTM, depth (km)
+    "a": (33.6046, -118.39525, 10.3),
+    "b": (33.4546, -118.54525, 3.3),
+    "c": (33.79676788, -118.41029244, 8.3),
+    "d": (33.8546, -118.14525, 5.3),
+}
+# All six components non-zero and all magnitudes different, and likewise the three
+# force components: a wrong sign or two swapped components changes the waveforms.
+MOMENT = dict(Mrr=6.2e24, Mtt=-4.9e24, Mpp=-2.3e24, Mrt=3.7e24, Mrp=-8.1e24, Mtp=1.7e24)   # dyne-cm
+FORCE = dict(E=0.6, N=-0.4, Z=0.9)
+VALIDATION_HDUR = 3.0   # s; 3.0/1.628 = 1.84 s is well above the database's own half duration
+CASES = [f"{kind}_{loc}" for kind in ("cmt", "force") for loc in POSITIONS]
+
+
+def validation_source(case, hdur=VALIDATION_HDUR):
+    """CMTSOLUTION or FORCESOLUTION of a validation case such as cmt_a."""
+    kind, loc = case.split("_")
+    lat, lon, depth = POSITIONS[loc]
+    if kind == "cmt":
+        return (
+            f"PDE 2000 01 01 00 00 00.00 {lat} {lon} {depth} 6.0 6.0 GFDB_VALIDATION\n"
+            f"event name:       {case}\n"
+            f"time shift:       0.0000\n"
+            f"half duration:    {hdur}\n"
+            f"latorUTM:         {lat}\n"
+            f"longorUTM:        {lon}\n"
+            f"depth:            {depth}\n"
+        ) + "".join(f"{name}:  {value:.6e}\n" for name, value in MOMENT.items())
+    return (
+        f"FORCE  001\n"
+        f"time shift:     0.0\n"
+        f"hdurorf0:       {hdur}\n"
+        f"latorUTM:       {lat}\n"
+        f"longorUTM:      {lon}\n"
+        f"depth:          {depth}\n"
+        f"source time function:            0\n"
+        f"factor force source:             1.d15\n"
+        f"component dir vect source E:     {FORCE['E']}\n"
+        f"component dir vect source N:     {FORCE['N']}\n"
+        f"component dir vect source Z_UP:  {FORCE['Z']}\n"
+    )
+
+
+def source_name(case):
+    return "CMTSOLUTION" if case.startswith("cmt") else "FORCESOLUTION"
+
+
 rule all:
     input:
         os.path.join(VARIANT, "check.ok"),
@@ -126,6 +191,26 @@ rule mesh:
             f.write("mesh done\n")
 
 
+def make_run_directory(sim):
+    """A run directory that shares the mesh of db_base."""
+    for d in ("DATA", "OUTPUT_FILES", "DATABASES_MPI"):
+        os.makedirs(os.path.join(sim, d), exist_ok=True)
+    if not os.path.exists(os.path.join(sim, "bin")):
+        os.symlink(SPECFEM_BIN, os.path.join(sim, "bin"))
+    # own DATABASES_MPI directory with links to the mesh files: the solver writes and
+    # deletes a test file in LOCAL_PATH at startup, so concurrent runs must not share it
+    base_db = os.path.abspath(os.path.join(BASE, "DATABASES_MPI"))
+    for name in os.listdir(base_db):
+        link = os.path.join(sim, "DATABASES_MPI", name)
+        if not os.path.lexists(link):
+            os.symlink(os.path.join(base_db, name), link)
+    # header files written by the mesher, read by the solver
+    for name in ("values_from_mesher.h", "surface_from_mesher.h"):
+        shutil.copy2(os.path.join(BASE, "OUTPUT_FILES", name), os.path.join(sim, "OUTPUT_FILES"))
+    for name in ("Par_file", "STATIONS", "GF_LOCATIONS"):
+        shutil.copy2(os.path.join(BASE, "DATA", name), os.path.join(sim, "DATA"))
+
+
 rule setup_station:
     """Run directory of one station, shared by its three components."""
     input:
@@ -134,22 +219,7 @@ rule setup_station:
         flag=os.path.join(SIMDIR, "{station}", "setup.done"),
     run:
         sim = os.path.join(SIMDIR, wildcards.station)
-        for d in ("DATA", "OUTPUT_FILES", "DATABASES_MPI"):
-            os.makedirs(os.path.join(sim, d), exist_ok=True)
-        if not os.path.exists(os.path.join(sim, "bin")):
-            os.symlink(SPECFEM_BIN, os.path.join(sim, "bin"))
-        # own DATABASES_MPI directory with links to the mesh files: the solver writes and
-        # deletes a test file in LOCAL_PATH at startup, so concurrent runs must not share it
-        base_db = os.path.abspath(os.path.join(BASE, "DATABASES_MPI"))
-        for name in os.listdir(base_db):
-            link = os.path.join(sim, "DATABASES_MPI", name)
-            if not os.path.lexists(link):
-                os.symlink(os.path.join(base_db, name), link)
-        # header files written by the mesher, read by the solver
-        for name in ("values_from_mesher.h", "surface_from_mesher.h"):
-            shutil.copy2(os.path.join(BASE, "OUTPUT_FILES", name), os.path.join(sim, "OUTPUT_FILES"))
-        for name in ("Par_file", "STATIONS", "GF_LOCATIONS"):
-            shutil.copy2(os.path.join(BASE, "DATA", name), os.path.join(sim, "DATA"))
+        make_run_directory(sim)
         set_par(os.path.join(sim, "DATA", "Par_file"), "GF_DATABASE_PATH", GFDB + "/")
         with open(output.flag, "w") as f:
             f.write("setup done\n")
@@ -168,6 +238,7 @@ rule reciprocal:
     """One reciprocal simulation: force in direction comp at the station."""
     input:
         previous_component,
+        XSPECFEM3D,
     output:
         flag=os.path.join(SIMDIR, "{station}", "done_{comp}.flag"),
     wildcard_constraints:
@@ -207,3 +278,130 @@ rule check:
     shell:
         "python {GF_UTILS}/gf_check_database.py {GFDB} --require-complete "
         "> {output}.log && mv {output}.log {output}"
+
+
+# --- validation ---
+
+wildcard_constraints:
+    case="|".join(CASES),
+
+
+rule validate:
+    """Extracted seismograms against forward simulations, source positions, and GUARD."""
+    input:
+        os.path.join(VALOUT, "gate.json"),
+        os.path.join(VALOUT, "guard.ok"),
+
+
+rule forward:
+    """One forward simulation of a validation source."""
+    input:
+        os.path.join(BASE, "mesh.done"),
+        XSPECFEM3D,
+    output:
+        flag=os.path.join(VALDIR, "{case}", "done.flag"),
+    threads: NPROC
+    run:
+        sim = os.path.join(VALDIR, wildcards.case)
+        make_run_directory(sim)
+        par = os.path.join(sim, "DATA", "Par_file")
+        set_par(par, "GF_DATABASE_ENABLED", ".false.")
+        set_par(par, "USE_FORCE_POINT_SOURCE", ".true." if wildcards.case.startswith("force") else ".false.")
+        with open(os.path.join(sim, "DATA", source_name(wildcards.case)), "w") as f:
+            f.write(validation_source(wildcards.case))
+        # see rule reciprocal: without output_solver.txt the log takes its place
+        shell(
+            "cd {sim} && {MPIRUN} ./bin/xspecfem3D > OUTPUT_FILES/run_solver.log 2>&1 && "
+            "if [ ! -f OUTPUT_FILES/output_solver.txt ]; then "
+            "cp OUTPUT_FILES/run_solver.log OUTPUT_FILES/output_solver.txt; fi"
+        )
+        with open(output.flag, "w") as f:
+            f.write("done\n")
+
+
+rule extract:
+    """The same source from the database."""
+    input:
+        os.path.join(VARIANT, "check.ok"),
+        XGF3D,
+    output:
+        log=os.path.join(VALOUT, "{case}", "xgf3d.log"),
+    run:
+        out = os.path.dirname(output.log)
+        source = os.path.join(out, source_name(wildcards.case))
+        with open(source, "w") as f:
+            f.write(validation_source(wildcards.case))
+        shell("{SPECFEM_BIN}/xgf3d --seis {GFDB} {source} {out} > {output.log}.tmp && mv {output.log}.tmp {output.log}")
+
+
+rule compare:
+    """Misfit of one source, and a figure per station; the limit is applied by rule gate."""
+    input:
+        log=os.path.join(VALOUT, "{case}", "xgf3d.log"),
+        forward=os.path.join(VALDIR, "{case}", "done.flag"),
+    output:
+        json=os.path.join(VALOUT, "{case}", "compare.json"),
+    shell:
+        "python {GF_UTILS}/gf_compare.py --gf {VALOUT}/{wildcards.case} --log {input.log} "
+        "--fwd {VALDIR}/{wildcards.case}/OUTPUT_FILES --db {GFDB} --label {wildcards.case} "
+        "--json {output.json} --png {VALOUT}/{wildcards.case}"
+
+
+rule location:
+    """Source positions, xgf3d against the solver."""
+    input:
+        logs=expand(os.path.join(VALOUT, "{case}", "xgf3d.log"), case=CASES),
+        forward=expand(os.path.join(VALDIR, "{case}", "done.flag"), case=CASES),
+    output:
+        os.path.join(VALOUT, "location.json"),
+    params:
+        pairs=[f"{c}={VALOUT}/{c}/xgf3d.log,{VALDIR}/{c}/OUTPUT_FILES/output_solver.txt" for c in CASES],
+        # a flat surface has no elevation to interpolate: there z is the same, and the local
+        # coordinates are up to the rounding of the stored coordinates (see the script)
+        limits="--max-local 2e-4 --max-z 1e-2" if VARIANT == "flat" else "",
+    shell:
+        "python {GF_UTILS}/gf_check_location.py {params.pairs} --json {output} {params.limits}"
+
+
+rule summary:
+    """One figure and one table of every source."""
+    input:
+        json=expand(os.path.join(VALOUT, "{case}", "compare.json"), case=CASES),
+        location=os.path.join(VALOUT, "location.json"),
+    output:
+        png=os.path.join(VALOUT, "gf_compare_summary.png"),
+        table=os.path.join(VALOUT, "gf_compare_summary.md"),
+    shell:
+        "python {GF_UTILS}/gf_summary.py --json {input.json} --location {input.location} "
+        "--title 'variant {VARIANT}' --threshold {THRESHOLD} --png {output.png} --table {output.table}"
+
+
+rule gate:
+    """Fails above THRESHOLD, after every figure and table has been written."""
+    input:
+        json=expand(os.path.join(VALOUT, "{case}", "compare.json"), case=CASES),
+        summary=os.path.join(VALOUT, "gf_compare_summary.md"),
+    output:
+        os.path.join(VALOUT, "gate.json"),
+    shell:
+        "python {GF_UTILS}/gf_summary.py --json {input.json} --title 'variant {VARIANT}' "
+        "--threshold {THRESHOLD} --gate {output}"
+
+
+rule guard:
+    """A source shorter than the database's own half duration must be reported as such."""
+    input:
+        os.path.join(VARIANT, "check.ok"),
+        XGF3D,
+    output:
+        os.path.join(VALOUT, "guard.ok"),
+    run:
+        out = os.path.join(VALOUT, "guard")
+        os.makedirs(out, exist_ok=True)
+        source = os.path.join(out, "CMTSOLUTION")
+        with open(source, "w") as f:
+            f.write(validation_source("cmt_a", hdur=0.5))
+        shell(
+            "{SPECFEM_BIN}/xgf3d --seis {GFDB} {source} {out} > {out}/xgf3d.log && "
+            "grep -E '^ +guard +=  *T' {out}/xgf3d.log > {output}"
+        )

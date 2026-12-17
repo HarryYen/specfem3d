@@ -4,7 +4,8 @@ This example builds a reciprocal Green function database (GFDB) with SPECFEM3D C
 for each station, three forward simulations with a point force at the station (directions
 N, E and Z) write the displacement of a small set of elements around chosen GF locations
 to HDF5 files. Seismograms for sources inside those elements can later be computed from
-the database without running the solver again (extraction is not part of this example yet).
+the database without running the solver again. The target `validate` does so for eight sources
+and compares the result with forward simulations.
 
 The model is the one of `../meshfem3D_examples/simple_model`: a 1 x 1 degree block, 30 km
 deep, UTM zone 11, 64 x 64 elements on 4 MPI slices, with an acoustic layer at about 19-21 km
@@ -24,11 +25,13 @@ The surface is written by `make_interfaces.py`; all other input is in `common/DA
 
 ## Running
 
-Compile SPECFEM3D with HDF5 (`./configure --with-hdf5 ...; make`), then from this directory:
+Compile SPECFEM3D with HDF5 (`./configure --with-hdf5 ...; make`, and `make gf3d` for
+`validate`), then from this directory:
 
 ```
 uv run snakemake --cores 4  --config variant=flat     # stations one after another
 uv run snakemake --cores 12 --config variant=topo     # three stations in parallel
+uv run snakemake --cores 8  --config variant=topo -- validate   # database and validation
 ```
 
 `uv` installs the Python packages listed in `uv.lock` into `.venv/`. The example uses
@@ -51,6 +54,25 @@ The workflow runs:
 5. `check`: `utils/green_function/gf_check_database.py --require-complete`
 
 The database is written to `<variant>/GFDB/`.
+
+## Validation
+
+`validate` first builds the database if needed, then:
+
+1. `forward`: one forward simulation for each of eight sources, a moment tensor and a force
+   near each GF location, shifted by about 0.3 element. (c) is shifted across the MPI slice
+   boundary, into a neighbor element. The sources are defined in the `Snakefile`: six
+   different non-zero moment tensor components, three different non-zero force components.
+2. `extract`: `bin/xgf3d --seis` for the same sources
+3. `compare`: `utils/green_function/gf_compare.py`, misfits and one figure per station
+4. `location`: `utils/green_function/gf_check_location.py`, source position against the solver
+5. `summary`, `gate`: one table and figure per variant; fails if the relative L2 misfit of a
+   component exceeds `THRESHOLD` (5e-3). Components smaller than 1 % of the largest one at
+   their station are reported but not judged.
+6. `guard`: a source shorter than the database can represent must be reported as `GUARD`
+
+The results are in `validation_output/<variant>/`. Reference tables are in
+`validation_output/gf_compare_summary_<variant>.md`.
 
 ## Notes
 

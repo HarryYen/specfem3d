@@ -1,0 +1,159 @@
+!=====================================================================
+!
+!                          S p e c f e m 3 D
+!                          -----------------
+!
+!     Main historical authors: Dimitri Komatitsch and Jeroen Tromp
+!                              CNRS, France
+!                       and Princeton University, USA
+!                 (there are currently many more authors!)
+!                           (c) October 2017
+!
+! This program is free software; you can redistribute it and/or modify
+! it under the terms of the GNU General Public License as published by
+! the Free Software Foundation; either version 3 of the License, or
+! (at your option) any later version.
+!
+! This program is distributed in the hope that it will be useful,
+! but WITHOUT ANY WARRANTY; without even the implied warranty of
+! MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+! GNU General Public License for more details.
+!
+! You should have received a copy of the GNU General Public License along
+! with this program; if not, write to the Free Software Foundation, Inc.,
+! 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+!
+!=====================================================================
+
+!----
+!---- test_gf_anchors -- the 27-anchor premise, against a real database
+!----
+!---- The whole extraction rests on one geometric claim: that the element
+!---- coordinate map is the tri-quadratic one through 27 anchor nodes. A mesh
+!---- builds its GLL points from 8 or 27 control nodes with the shape
+!---- functions, so the stored xyz(3,5,5,5) *is* a tri-quadratic (or a
+!---- tri-linear, which is one) sampled at GLL points, and the anchors must
+!---- reproduce all 125 of them.
+!----
+!---- This test checks that against every element of a database, which makes
+!---- it 125 x nelem independently stored values versus one map. If it fails,
+!---- the anchor route -- coordinates, Jacobian, strain, everything
+!---- downstream -- is invalid.
+!----
+!---- On the tolerance. The coordinates are stored as real(CUSTOM_REAL), so
+!---- with CUSTOM_REAL = 4 both the anchors and the values they must
+!---- reproduce carry a float32 rounding: up to 0.25 m at a UTM northing of
+!---- 3.7e6 m. That is the mesh's own precision, shared with the solver, and
+!---- it scales with the size of the coordinates and not of the element, which
+!---- is why the tolerance is relative to db%length_scale.
+!----
+
+  program test_gf_anchors
+
+  use gf_par, only: t_gfdb,gf_errmsg,gf_error_string,GF_OK
+  use gf_database, only: gf_open,gf_close
+  use gf_locate, only: gf_check_anchors,gf_check_anchors_all,gf_locate_release
+
+  use gf_manufactured, only: gf_report,gf_report_true
+
+  use constants, only: MAX_STRING_LEN
+
+  implicit none
+
+  ! local parameters
+  character(len=MAX_STRING_LEN) :: dbpath
+  type(t_gfdb) :: db
+  integer :: nfail,ierr,nargs,ielem_worst
+  double precision :: worst_err,err_one
+
+  nfail = 0
+
+  nargs = command_argument_count()
+  if (nargs < 1) then
+    write(*,'(a)') 'usage: test_gf_anchors <GFDB>'
+    stop 1
+  endif
+  call get_command_argument(1,dbpath)
+
+  write(*,'(a)') ''
+  write(*,'(a)') 'test_gf_anchors'
+  write(*,'(a)') ''
+  write(*,'(a,a)') '  database = ',trim(dbpath)
+  write(*,'(a)') ''
+
+  ! the per-element completion scan is not what is being tested here, and it
+  ! is the slow part of gf_open on a large database
+  call gf_open(dbpath,db,ierr,check_completion = .false.)
+  if (ierr /= GF_OK) then
+    write(*,'(a)') '  could not open the database'
+    write(*,'(a)') '  '//trim(gf_error_string(ierr))//': '//trim(gf_errmsg)
+    stop 1
+  endif
+
+  write(*,'(a,i0)') '  elements = ',db%nelem
+  write(*,'(a)') ''
+
+  call gf_report_true('database has elements             ',db%nelem > 0,nfail)
+
+  !--------------------------------------------------------------------
+  ! every element, every GLL point
+  !--------------------------------------------------------------------
+
+  call gf_check_anchors_all(db,worst_err,ielem_worst,ierr)
+  call gf_report_true('anchor sweep completed            ',ierr == GF_OK,nfail)
+
+  if (ierr /= GF_OK) then
+    write(*,'(a)') '  '//trim(gf_error_string(ierr))//': '//trim(gf_errmsg)
+    call gf_close(db)
+    stop 1
+  endif
+
+  ! this value is what 7.test_gf_anchors.sh reads back to compare the
+  ! library against `xgf3d --check-anchors`, in es22.14 so that the
+  ! comparison is not limited by the printed precision; in m
+  write(*,'(a,es22.14)') '     worst anchor residual    = ',worst_err
+  write(*,'(a,es22.14)') '     over the length scale    = ',worst_err/db%length_scale
+  if (ielem_worst > 0) then
+    write(*,'(a,a)')     '     worst element            = ',db%morton_hex(ielem_worst)
+  endif
+
+  ! The bound is written here rather than taken from the library's
+  ! GF_ANCHOR_TOL, so that a change to that constant cannot move the
+  ! assertion with it. float32 epsilon is 1.19e-7, so a residual far *below*
+  ! ~1e-8 of the length scale would mean the database was written by a
+  ! CUSTOM_REAL = 8 solver, and one far above 1e-7 that the map is not
+  ! tri-quadratic at all.
+  call gf_report_true('residual sits at the float32 floor',worst_err < 1.d-6*db%length_scale,nfail)
+  if (worst_err < 1.d-10*db%length_scale) then
+    write(*,'(a)') '     note: residual well below the float32 floor;'
+    write(*,'(a)') '           this database was probably written by a CUSTOM_REAL = 8 solver'
+  endif
+
+  !--------------------------------------------------------------------
+  ! the single-element entry point must agree with the sweep
+  !
+  ! gf_locate_source() checks the element it accepts, once per locate,
+  ! rather than sweeping the database at open time; test_gf_locate pins that
+  ! check against gf_check_anchors(). The two paths must not drift apart.
+  !--------------------------------------------------------------------
+
+  if (ielem_worst > 0) then
+    call gf_check_anchors(db,ielem_worst,err_one,ierr)
+    call gf_report_true('single-element check completed    ',ierr == GF_OK,nfail)
+    call gf_report_true('single-element check == sweep     ',err_one == worst_err,nfail)
+  endif
+
+  !--------------------------------------------------------------------
+
+  call gf_locate_release()
+  call gf_close(db)
+
+  write(*,'(a)') ''
+  if (nfail /= 0) then
+    write(*,'(a,i0,a)') 'test_gf_anchors: ',nfail,' assertion(s) FAILED'
+    stop 1
+  endif
+
+  write(*,'(a)') 'test_gf_anchors: all assertions passed'
+
+  end program test_gf_anchors
