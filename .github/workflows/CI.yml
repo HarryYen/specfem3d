@@ -1100,8 +1100,13 @@ jobs:
       run: ./.github/scripts/run_install.sh
       shell: bash
 
-    - name: Install h5dump
-      run: sudo apt-get install -yq --no-install-recommends hdf5-tools
+    - name: Install h5dump and python test environment
+      run: |
+        sudo apt-get install -yq --no-install-recommends hdf5-tools
+        pip install --user uv
+        uv sync --locked --group test --project utils/green_function
+        h5dump --version
+        utils/green_function/.venv/bin/python -c "import numpy, h5py, obspy; print('numpy', numpy.__version__, 'h5py', h5py.__version__, 'obspy', obspy.__version__)"
       shell: bash
 
     - name: gf3d
@@ -1110,7 +1115,7 @@ jobs:
         HDF5_LIBS: "-L/usr/lib/x86_64-linux-gnu/hdf5/openmpi"
       run: |
         ./configure --enable-debug --with-hdf5 MPI_INC="${MPI_INCLUDE}"
-        make -j2 xgf3d
+        make -j2 gf3d
       shell: bash
 
     - name: gf3d tests
@@ -1118,6 +1123,7 @@ jobs:
         HDF5_INC: /usr/include/hdf5/openmpi
         HDF5_LIBS: "-L/usr/lib/x86_64-linux-gnu/hdf5/openmpi"
         GF3D_TEST_STRICT: 1
+        GF3D_PYTHON: ${{ github.workspace }}/utils/green_function/.venv/bin/python
       run: MPI_INC="${MPI_INCLUDE}" make tests gf3d
       shell: bash
 
