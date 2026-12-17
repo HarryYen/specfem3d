@@ -104,7 +104,7 @@
   !--- types, constants and error handling
   use gf_par, only: &
     t_gfdb, t_gf_station, t_gf_source, t_gf_location, t_gf_taxis, t_gf_stf, &
-    GF3D_VERSION, GF_NCOMP, GF_MORTON_HEXLEN, GF_STATION_ID_LEN, &
+    GF3D_VERSION, GF_FLAVOR, GF_NCOMP, GF_MORTON_HEXLEN, GF_STATION_ID_LEN, &
     GF_XI_TOL, GF_NCAND, GF_ANCHOR_TOL, &
     GF_OK, GF_ERR_NO_HDF5, GF_ERR_NO_PATH, GF_ERR_NO_FILE, GF_ERR_HDF5, &
     GF_ERR_IO, GF_ERR_FORMAT, GF_ERR_MISMATCH, GF_ERR_INCOMPLETE, &

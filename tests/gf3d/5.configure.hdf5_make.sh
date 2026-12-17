@@ -2,7 +2,8 @@
 ###################################################
 #
 # Reconfigures this test directory with --with-hdf5 and builds
-# lib/libgf3d.a and bin/xgf3d, for the tests that need a real database.
+# lib/libgf3d.a, lib/libgf3d.so and bin/xgf3d, for the tests that need a
+# real database.
 #
 # Skips cleanly when HDF5 is not available, which is what Test 0, the macOS
 # job and the Intel jobs do: `make tests` runs there after a bare
@@ -102,6 +103,16 @@ fi
 echo "binary exists: $var" >> $testdir/results.log
 echo "library exists: lib/libgf3d.a" >> $testdir/results.log
 
+# the shared object and the C header. A missing one is a build regression,
+# not a reason to skip: `make gf3d` just succeeded, so it promised them.
+for f in ./lib/libgf3d.so ./include/gf3d.h; do
+  if [ ! -e "$f" ]; then
+    echo "make gf3d did not produce $f, please check..." >> $testdir/results.log
+    exit 1
+  fi
+  echo "exists: $f" >> $testdir/results.log
+done
+
 # the module file's name follows the compiler's own case convention
 if [ ! -e ./include/gf3d.mod ] && [ ! -e ./include/GF3D.mod ]; then
   echo "make gf3d did not install the public module into include/" >> $testdir/results.log
@@ -109,11 +120,60 @@ if [ ! -e ./include/gf3d.mod ] && [ ! -e ./include/GF3D.mod ]; then
 fi
 echo "exists: include/gf3d.mod" >> $testdir/results.log
 
+# the C entry points must actually be exported from the shared object
+echo "checking the exported C symbols" >> $testdir/results.log
+if command -v nm > /dev/null 2>&1; then
+  for sym in gf3d_version gf3d_api_version gf3d_flavor gf3d_sizeof \
+             gf3d_last_error gf3d_error_string gf3d_open gf3d_close \
+             gf3d_get_info gf3d_get_station gf3d_cache_stats gf3d_locate \
+             gf3d_get_plan gf3d_ndp gf3d_partial_name gf3d_seismograms \
+             gf3d_partials gf3d_element_block gf3d_weights \
+             gf3d_stf_kernel_size gf3d_stf_kernel; do
+    if ! nm -D --defined-only ./lib/libgf3d.so 2>/dev/null | grep -q " T $sym$"; then
+      echo "libgf3d.so does not export $sym, please check..." >> $testdir/results.log
+      exit 1
+    fi
+  done
+  echo "all C entry points are exported" >> $testdir/results.log
+
+  # What the shared object leaves to the loader must be the runtimes it is
+  # linked against -- libc/libm, the Fortran runtime (_gfortran_*), HDF5
+  # (H5*, h5*, __h5*_MOD_*), OpenMP -- and nothing of the solver's: an
+  # unresolved Fortran procedure (name_) or module procedure (__mod_MOD_name)
+  # of ours would load and then fail at the first call that reaches it.
+  echo "checking the undefined symbols of libgf3d.so" >> $testdir/results.log
+  if nm -u ./lib/libgf3d.so | awk '{print $NF}' | sed 's/@.*//' \
+       | grep -v '^_gfortran\|^__h5\|^h5\|^H5\|^GOMP_\|^omp_\|^__gmon_start__$\|^_ITM_' \
+       | grep -i '_MOD_\|_$\|mpi' >> $testdir/results.log 2>&1; then
+    echo "libgf3d.so leaves symbols of ours unresolved (above), please check..." >> $testdir/results.log
+    exit 1
+  fi
+  echo "no unresolved symbol of ours" >> $testdir/results.log
+fi
+
+# The point of baking an rpath into the shared object is that ctypes can
+# load it with no LD_LIBRARY_PATH set. Check that, rather than assuming it.
+if command -v ldd > /dev/null 2>&1; then
+  echo "checking that libgf3d.so resolves HDF5 without LD_LIBRARY_PATH" >> $testdir/results.log
+  env -u LD_LIBRARY_PATH ldd ./lib/libgf3d.so >> $testdir/results.log 2>&1
+  if env -u LD_LIBRARY_PATH ldd ./lib/libgf3d.so 2>/dev/null | grep -i "hdf5.*not found" > /dev/null; then
+    echo "libgf3d.so cannot find HDF5 without LD_LIBRARY_PATH, please check..." >> $testdir/results.log
+    exit 1
+  fi
+fi
+
 # the library itself must reference no MPI symbol. HDF5 may of course be a
 # parallel build and drag libmpi in transitively; that is HDF5's dependency,
-# not ours, so this checks our own objects rather than ldd of the binary.
+# not ours, so this checks our own objects rather than ldd of the binary or
+# of the shared object.
 echo "checking that libgf3d.a references no MPI" >> $testdir/results.log
-if nm ./obj/gf_*.o ./obj/gf3d_main*.o | grep -i ' U .*mpi_' >> $testdir/results.log 2>&1; then
+# The solver's readers reused here (get_cmt, get_force; in the shared
+# library their -fPIC twins) call exit_MPI_without_rank, which
+# gf_mpi_stubs.f90 defines: a reference to a name the stubs define is
+# satisfied inside the library, so those names are taken out first.
+stubs=`nm --defined-only ./obj/gf_mpi_stubs*.o | awk '$2 == "T" {print $3}' | sort -u`
+if nm ./obj/gf_*.o ./obj/gf3d_main*.o ./obj/gf3d_capi*.o ./obj/*.gfpic.o \
+   | grep -i ' U .*mpi_' | grep -v -w -F "$stubs" >> $testdir/results.log 2>&1; then
   echo "a gf3d object references MPI, please check..." >> $testdir/results.log
   exit 1
 fi

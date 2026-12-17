@@ -43,6 +43,16 @@ FCFLAGS_f90 = @FCFLAGS_f90@ -I${SETUP}
 FC_MODEXT = @FC_MODEXT@
 FC_MODDIR = @FC_MODDIR@
 
+# module output/search flags, used by src/gf3d/ to build the -fPIC objects of
+# lib/libgf3d.so into their own module directory.
+#
+# configure appends ${ac_empty} to either flag when it needs a trailing space
+# (ifort's "-module ", as opposed to gfortran's "-J"), so ac_empty must exist
+# here and expand to nothing.
+ac_empty =
+FC_MODOUT = @FC_MODOUT@
+FC_MODINC = @FC_MODINC@
+
 FCCOMPILE_CHECK =@FCENV@ ${FC} ${FCFLAGS} $(FLAGS_CHECK) $(COND_OPENMP_FFLAGS)
 
 MPIFCCOMPILE_CHECK =@FCENV@ ${MPIFC} ${FCFLAGS} $(FLAGS_CHECK) $(COND_OPENMP_FFLAGS)
@@ -555,7 +565,7 @@ ifeq (${USE_BUNDLED_SCOTCH},1)
 	$(MAKE) -C ${SCOTCH_DIR}/src realclean
 endif
 	-rm -rf $E/* $O/*
-	-rm -f $L/libgf3d.a
+	-rm -f $L/libgf3d.a $L/libgf3d.so
 
 # unit testing
 # If the first argument is "test"...
@@ -642,6 +652,7 @@ ifeq ($(HDF5), yes)
 	@echo "- Green function database extraction: [make gf3d]"
 	@echo "    xgf3d"
 	@echo "    lib/libgf3d.a   (with include/gf3d.mod)"
+	@echo "    lib/libgf3d.so  (with include/gf3d.h for C and include/gf3d.mod for Fortran)"
 	@echo ""
 endif
 	@echo "for unit testing:"
