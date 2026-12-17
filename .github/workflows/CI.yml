@@ -1109,7 +1109,7 @@ jobs:
         HDF5_INC: /usr/include/hdf5/openmpi
         HDF5_LIBS: "-L/usr/lib/x86_64-linux-gnu/hdf5/openmpi"
       run: |
-        ./configure --enable-debug --with-hdf5
+        ./configure --enable-debug --with-hdf5 MPI_INC="${MPI_INCLUDE}"
         make -j2 xgf3d
       shell: bash
 
@@ -1118,7 +1118,7 @@ jobs:
         HDF5_INC: /usr/include/hdf5/openmpi
         HDF5_LIBS: "-L/usr/lib/x86_64-linux-gnu/hdf5/openmpi"
         GF3D_TEST_STRICT: 1
-      run: make tests gf3d
+      run: MPI_INC="${MPI_INCLUDE}" make tests gf3d
       shell: bash
 
     - name: Summary
