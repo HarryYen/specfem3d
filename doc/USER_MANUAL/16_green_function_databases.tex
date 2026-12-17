@@ -351,18 +351,74 @@ contains
 
 end program extract
 \end{verbatim}
-Compile it with the compiler that built the library, and link HDF5 as for the solver:
+Compile it with the compiler that built the library:
 \begin{verbatim}
 gfortran extract.f90 -I<specfem>/include -L<specfem>/lib -lgf3d \
-         -L<hdf5>/lib -lhdf5_fortran -lhdf5hl_fortran -lhdf5
+         -Wl,-rpath,<specfem>/lib
 \end{verbatim}
-\texttt{get\_partials} returns the partial derivatives as well.
+No HDF5 flags are needed: the shared library \texttt{lib/libgf3d.so} records HDF5
+as a dependency of its own, with the path of the HDF5 libraries it was built
+with. Linking the static \texttt{lib/libgf3d.a} instead works too, and then the
+HDF5 libraries must be linked as for the solver.
+The module file \texttt{include/gf3d.mod} can be read only by the compiler that
+wrote it. \texttt{get\_partials} returns the partial derivatives as well.
+Complete programs are in
+\url{EXAMPLES/applications/green_function_database/api_demos/fortran/}.
+
+\subsection{C API}
+
+A C program includes \texttt{include/gf3d.h} and links the same shared library:
+\begin{verbatim}
+gcc extract.c -I<specfem>/include -L<specfem>/lib -lgf3d \
+    -Wl,-rpath,<specfem>/lib
+\end{verbatim}
+A database is an integer handle returned by \texttt{gf3d\_open}. The caller allocates
+the output arrays, in C order, with the components N, E, Z:
+\begin{verbatim}
+double seis[nstations][3][nt];       /* seismograms, m */
+double dp[nstations][ndp][3][nt];    /* partial derivatives */
+\end{verbatim}
+Every function that can fail returns a status code, and \texttt{gf3d\_last\_error} gives the
+message. The header documents every function, the units, and the formula of the
+source time function conversion. \texttt{gf3d\_flavor} returns \texttt{cartesian}:
+specfem3d\_globe builds a library of the same name for its own databases, with a
+different interface.
+
+\subsection{Python API}
+
+The Python package \texttt{gf3d} calls \texttt{lib/libgf3d.so}. Install it with
+\begin{verbatim}
+pip install -e utils/green_function
+\end{verbatim}
+or set \texttt{PYTHONPATH} to \texttt{utils/green\_function}. For a build outside
+the source tree, set \texttt{GF3D\_LIB} to the path of \texttt{libgf3d.so}. A
+minimal script:
+\begin{verbatim}
+import gf3d
+
+with gf3d.Database("GFDB", max_elements=4) as db:
+    cmt = gf3d.CMTSource.read("CMTSOLUTION")
+    r = db.seismograms(cmt)
+
+print(r.station_ids)   # ['GF.S01', 'GF.S02', 'GF.S03']
+print(r.data.shape)    # (stations, 3, time): components N, E, Z in m
+print(r.t[:3])         # time in s, t = 0 at the centroid time
+\end{verbatim}
+\texttt{db.partials(cmt)} also returns the partial derivatives in
+\texttt{r.dp}, with their names and units in \texttt{r.dp\_names} and
+\texttt{r.dp\_units}, and \texttt{r.to\_stream()} converts the result to an ObsPy
+\texttt{Stream} with the channel names of \texttt{xgf3d}. A source position is
+given as in the source files: \texttt{db.locate(latorUTM, longorUTM, depth)}.
+Errors raise a \texttt{gf3d.GF3DError}. The package must not be installed
+together with the package of the same name from specfem3d\_globe. See
+\url{utils/green_function/gf3d/README.md} and
+\url{EXAMPLES/applications/green_function_database/api_demos/python/} for more.
 
 \subsection{Element data and weights}\label{sec:gf-weights-api}
 
-A program that evaluates many sources in the same element can do the sum of
-Equation~(\ref{eq:gf-weights}) itself, on a GPU for example, and call the
-library only for the ingredients:
+A sampler, for example Markov chain Monte Carlo, evaluates many sources in the
+same element. It can do the sum of Equation~(\ref{eq:gf-weights}) itself, on a
+GPU for example, and call the library only for the ingredients:
 \begin{itemize}
 \item \texttt{gf\_element\_export}: the stored displacement of one element for a set
   of stations, in the order the sum reads it. It is read once per element, and does not
@@ -380,7 +436,33 @@ x_{s,a}(t) = \mathrm{scale}_s \sum_{m} u_{s,a}(t,m)\, w_m,
 \end{equation}
 A partial derivative is the same sum with its own weights. The centroid time has no
 weight: a change of it shifts the trace. The comments of these routines
-in \texttt{src/gf3d/} give the exact shapes and units.
+in \texttt{src/gf3d/} give the exact shapes and units. In Python:
+\begin{verbatim}
+import numpy as np
+import gf3d
+
+db = gf3d.Database("GFDB")
+cmt = gf3d.CMTSource.read("CMTSOLUTION")
+
+W = db.weights(cmt, kind=2)                # W.w (375,), W.dw (9, 375), W.scale
+u = db.element_block(W.location.ielem)     # (stations, 3, time, 375), float32
+x = W.scale[:, None, None] * (u @ W.w)     # (stations, 3, time)
+\end{verbatim}
+The result $x$ does not contain the source time function yet. This is on
+purpose: you choose the source time function. \texttt{gf3d.stf\_kernel(kind,
+hdur, dt, trunc)} returns the kernel the library uses, and \texttt{db.plan(cmt)}
+gives the values the library would use for this source. The header file
+\texttt{include/gf3d.h} gives the exact formula of the convolution. With the
+library's own kernel, the result is \texttt{db.seismograms(cmt)} up to
+rounding.
+
+\texttt{element\_block(ielem, nt=n)} reads only the first $n$ samples. The
+source time function at the last \texttt{plan.khalf} samples needs data after
+them, so read that many more samples than you keep. One element needs
+$n_{\mathrm{sta}}\cdot 3\cdot n\cdot 375\cdot 4$ bytes. The same calls exist in C
+(\texttt{gf3d\_element\_block}, \texttt{gf3d\_weights}, \texttt{gf3d\_stf\_kernel}).
+A complete example is
+\url{EXAMPLES/applications/green_function_database/api_demos/python/gf3d_sampler_demo.py}.
 
 \section{Example}\label{sec:gf-examples}
 
@@ -410,6 +492,17 @@ $\|u_{\mathrm{GF}}-u_{\mathrm{fwd}}\|_2/\|u_{\mathrm{fwd}}\|_2$ of any station a
 $1.5\times10^{-3}$ with the flat surface and $4.4\times10^{-3}$ with topography; the workflow
 fails above $5\times10^{-3}$
 (Figure~\ref{fig:gf-validation}).
+
+The target \texttt{demos} runs the programs of \texttt{api\_demos/} on the database
+after the validation: two Fortran programs, built with the \texttt{Makefile} there,
+and three Python scripts. They show the API step by step: the partial derivatives
+of the moment tensor reproduce the seismogram, a location derivative predicts the
+seismogram of a moved source with an error that falls with the square of the
+step, several sources are extracted from one open database, and the element data
+and weights give the seismograms of the library:
+\begin{verbatim}
+uv run snakemake --cores 8 --config variant=topo -- demos
+\end{verbatim}
 
 \begin{figure}[htbp]
 \centering
